@@ -24,6 +24,10 @@ the whole flight.
 from __future__ import annotations
 
 import json
+import logging
+import os
+import queue
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -33,6 +37,16 @@ from typing import Protocol
 from ..planning.geo import haversine_m
 from .camera import Camera
 from .geotag import GeoTag, write_geotag
+from .camera_guard import GuardedCamera
+from .sessions import GAP_SOURCE, EarlierParts, SessionInfo, next_number
+
+log = logging.getLogger(__name__)
+
+#: A photo starting later than this after its trigger is skipped. The aircraft has
+#: moved on, so the photo would be tagged with a place it does not show. At 8 m/s
+#: one second is 8 m. Provisional: choose the real value from the delays recorded
+#: in captures.jsonl once the camera has been timed on the Pi.
+MAX_TRIGGER_DELAY_S = float(os.environ.get("DRONE_MAX_TRIGGER_DELAY_S", "1.0"))
 
 
 @dataclass(frozen=True)
@@ -176,7 +190,9 @@ class DistanceTrigger:
 @dataclass
 class CaptureStats:
     captured: int = 0
+    #: Triggers that produced no photo, for whatever reason.
     failed: int = 0
+    #: Counted as they arrive, so a stuck camera shows as triggers with no photos.
     triggers: int = 0
     started_at: float = field(default_factory=time.monotonic)
     last_error: str | None = None
@@ -184,6 +200,28 @@ class CaptureStats:
     @property
     def elapsed_s(self) -> float:
         return time.monotonic() - self.started_at
+
+    @property
+    def pending(self) -> int:
+        return self.triggers - self.captured - self.failed
+
+
+def _new_directory(root: Path, name: str) -> Path:
+    """Create a folder that did not exist before, adding a number if needed.
+
+    A Pi has no battery-backed clock, so without internet it can boot with an old
+    time and produce a name it has already used. Photos are numbered from 1 in
+    each session, so reusing a folder would overwrite an earlier flight.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    attempt = 1
+    while True:
+        directory = root / (name if attempt == 1 else f"{name}_{attempt}")
+        try:
+            directory.mkdir()
+            return directory
+        except FileExistsError:
+            attempt += 1
 
 
 class CaptureSession:
@@ -201,27 +239,125 @@ class CaptureSession:
         output_root: str | Path,
         name: str | None = None,
         filename_prefix: str = "IMG",
+        armed: bool = False,
+        earlier: EarlierParts | None = None,
     ) -> None:
         self.camera = camera
+        number = next_number(Path(output_root))
         stamp = name or datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
-        self.directory = Path(output_root) / stamp
+        self.directory = _new_directory(Path(output_root), stamp)
         self.images_dir = self.directory / "images"
-        self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.images_dir.mkdir()
+        # Photos are finished here, then moved, so images/ never holds half a photo.
+        self.partial_dir = self.directory / "partial"
+        #: Earlier folders of the same flight, when the service restarted mid-air.
+        self.earlier = earlier
+        self.info = SessionInfo(
+            number=number,
+            flight=earlier.info.flight if earlier else self.directory.name,
+            part=earlier.info.part + 1 if earlier else 1,
+            armed=armed,
+        )
+        self.info.save(self.directory)
         self.manifest_path = self.directory / "captures.jsonl"
         self.filename_prefix = filename_prefix
         self.stats = CaptureStats()
 
-    def capture(self, event: TriggerEvent) -> Path | None:
-        """Take one photo for a trigger. Returns the path, or None on failure."""
-        self.stats.triggers += 1
-        sequence = self.stats.triggers
-        path = self.images_dir / f"{self.filename_prefix}_{sequence:04d}.jpg"
+    def mark_armed(self) -> None:
+        """This session turned out to be a flight, not shots on the bench."""
+        self.info.armed = True
+        self.info.save(self.directory)
+
+    def separate(self) -> None:
+        """Undo joining an earlier flight that turned out to be a different one."""
+        self.earlier = None
+        self.info.flight, self.info.part = self.directory.name, 1
+        self.info.save(self.directory)
+
+    def finish(self) -> None:
+        """Mark the flight as properly ended, so a restart does not continue it."""
+        self.info.closed = True
+        self.info.save(self.directory)
+        try:
+            self.partial_dir.rmdir()  # only succeeds when empty
+        except OSError:
+            pass
+
+    def save_plan(self, plan: dict) -> None:
+        """Keep the planned survey with its photos, for the coverage check."""
+        with (self.directory / "plan.json").open("w", encoding="utf-8") as handle:
+            json.dump(plan, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def register(self, count: int = 1) -> int:
+        """Count triggers as they arrive. Returns the first one's number."""
+        first = self.stats.triggers + 1
+        self.stats.triggers += count
+        return first
+
+    def miss(
+        self,
+        event: TriggerEvent,
+        reason: str,
+        sequence: int | None = None,
+        delay_s: float | None = None,
+    ) -> None:
+        """Record a trigger that no photo was taken for."""
+        if sequence is None:
+            sequence = self.register()
+        self.stats.failed += 1
+        self.stats.last_error = reason
+        self._write([self._entry(
+            sequence, asdict(event), datetime.now(timezone.utc), None, reason, delay_s
+        )])
+
+    def miss_unseen(self, sequence: int, image_indexes: list[int], reason: str) -> None:
+        """Record triggers known only from the gap they left in the image numbers.
+
+        Written together: one trip to the card for each would hold up live photos.
+        """
+        self.stats.failed += len(image_indexes)
+        self.stats.last_error = reason
+        now = datetime.now(timezone.utc)
+        self._write([
+            self._entry(
+                sequence + n,
+                {"lat": None, "lon": None, "image_index": index, "source": GAP_SOURCE},
+                now, None, reason,
+            )
+            for n, index in enumerate(image_indexes)
+        ])
+
+    def capture(
+        self,
+        event: TriggerEvent,
+        sequence: int | None = None,
+        delay_s: float = 0.0,
+        start_within_s: float | None = None,
+    ) -> Path | None:
+        """Take one photo for a trigger. Returns the path, or None on failure.
+
+        ``delay_s`` is how long the trigger has already waited, and
+        ``start_within_s`` how much longer it may wait for the camera.
+        """
+        if sequence is None:
+            sequence = self.register()
+        name = f"{self.filename_prefix}_{sequence:04d}.jpg"
+        path, partial = self.images_dir / name, self.partial_dir / name
         captured_at = datetime.now(timezone.utc)
+        asked = time.monotonic()
 
         try:
-            self.camera.capture(path)
+            if start_within_s is not None and isinstance(self.camera, GuardedCamera):
+                self.camera.capture(partial, start_within_s=start_within_s)
+            else:
+                self.camera.capture(partial)
+            capture_s = time.monotonic() - asked
+            # The camera may have been busy with a preview before it began.
+            delay_s += max(0.0, getattr(self.camera, "last_start_s", asked) - asked)
             write_geotag(
-                path,
+                partial,
                 GeoTag(
                     lat=event.lat,
                     lon=event.lon,
@@ -231,36 +367,143 @@ class CaptureSession:
                     relative_alt_m=event.alt_rel_m,
                 ),
             )
+            _move_to_disk(partial, path)
         except Exception as error:  # noqa: BLE001 — one bad frame must not end a flight
             self.stats.failed += 1
             self.stats.last_error = str(error)
-            self._record(sequence, event, captured_at, None, str(error))
+            self._write([self._entry(
+                sequence, asdict(event), captured_at, None, str(error), delay_s
+            )])
             return None
 
         self.stats.captured += 1
-        self._record(sequence, event, captured_at, path, None)
+        self._write([self._entry(
+            sequence, asdict(event), captured_at, path, None, delay_s, capture_s
+        )])
         return path
 
-    def _record(
+    def _entry(
         self,
         sequence: int,
-        event: TriggerEvent,
+        details: dict,
         captured_at: datetime,
         path: Path | None,
         error: str | None,
-    ) -> None:
-        record = {
+        delay_s: float | None = None,
+        capture_s: float | None = None,
+    ) -> dict:
+        return {
             "seq": sequence,
             "time": captured_at.isoformat(),
             "file": path.name if path else None,
             "error": error,
-            **asdict(event),
+            "flight": self.info.flight,
+            "part": self.info.part,
+            # From the trigger reaching the Pi until the camera was asked, and how
+            # long the camera then took. The shutter opens somewhere in the second.
+            "delay_s": None if delay_s is None else round(delay_s, 3),
+            "capture_s": None if capture_s is None else round(capture_s, 3),
+            **details,
         }
+
+    def _write(self, entries: list[dict]) -> None:
         with self.manifest_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record) + "\n")
+            handle.write("".join(json.dumps(entry) + "\n" for entry in entries))
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def close(self) -> None:
         self.camera.close()
+
+
+def _move_to_disk(partial: Path, path: Path) -> None:
+    """Force a photo onto the card, then give it its real name.
+
+    The battery is often pulled right after landing.
+    """
+    with partial.open("rb+") as handle:
+        os.fsync(handle.fileno())
+    os.replace(partial, path)
+    if os.name == "posix":  # the folder entry needs syncing too; Windows cannot
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+
+class PhotoQueue:
+    """Takes photos on its own thread, in order.
+
+    A full-size capture takes around a second. Doing that on the thread reading
+    the flight controller would let triggers pile up unread, and every photo would
+    be taken later and later while still carrying its trigger's position. Here
+    triggers are timed as they arrive, and any the camera cannot reach in time are
+    recorded as missed rather than photographed in the wrong place.
+    """
+
+    def __init__(self, max_delay_s: float = MAX_TRIGGER_DELAY_S) -> None:
+        self.max_delay_s = max_delay_s
+        self._queue: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+
+    def submit(self, session: CaptureSession, event: TriggerEvent) -> None:
+        received = time.monotonic()
+        sequence = session.register()
+        self._put(lambda: self._take(session, event, sequence, received))
+
+    def submit_lost(self, session: CaptureSession, image_indexes: list[int], reason: str) -> None:
+        """Record triggers that never reached the Pi."""
+        first = session.register(len(image_indexes))
+        log.warning("%d camera trigger(s) lost: %s", len(image_indexes), reason)
+
+        self._put(lambda: session.miss_unseen(first, image_indexes, reason))
+
+    def finish(self, session: CaptureSession) -> None:
+        """Close a session once its outstanding photos are done."""
+
+        def close() -> None:
+            log.info(
+                "photo session %s closed: %d photos, %d missed",
+                session.directory.name, session.stats.captured, session.stats.failed,
+            )
+            session.finish()
+
+        self._put(close)
+
+    def flush(self, timeout_s: float) -> bool:
+        """Wait for everything queued so far. False if it did not finish in time."""
+        done = threading.Event()
+        self._put(done.set)
+        return done.wait(timeout_s)
+
+    def _take(
+        self, session: CaptureSession, event: TriggerEvent, sequence: int, received: float
+    ) -> None:
+        failed_before = session.stats.failed
+        delay = time.monotonic() - received
+        if delay > self.max_delay_s:
+            session.miss(
+                event, f"camera too slow: {delay:.1f} s behind the trigger", sequence, delay
+            )
+        else:
+            session.capture(event, sequence, delay, self.max_delay_s - delay)
+        if session.stats.failed > failed_before:
+            log.warning("photo %d missed: %s", sequence, session.stats.last_error)
+
+    def _put(self, job) -> None:
+        self._queue.put(job)
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="photos", daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            job = self._queue.get()
+            try:
+                job()
+            except Exception:  # noqa: BLE001 — e.g. a full disk; the next may work
+                log.exception("photo handling failed")
 
 
 class CaptureService:

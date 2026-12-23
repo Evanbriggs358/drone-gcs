@@ -15,6 +15,7 @@ Environment:
 from __future__ import annotations
 
 import argparse
+import logging
 
 import uvicorn
 
@@ -26,6 +27,7 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8001)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     from .service import FC_ENDPOINT, PHOTO_ROOT, USE_FAKE_CAMERA
 

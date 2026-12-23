@@ -50,6 +50,15 @@ header h1 { margin: 0; font-size: 16px; letter-spacing: .3px; }
 .sim-banner b { color: #fff; letter-spacing: .04em; }
 .sim-banner span { font-weight: 400; }
 
+/* Photos are being missed right now. */
+.camera-banner {
+  background: #8e1519;
+  color: #fff;
+  padding: 10px 20px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
 /* -- page shell --------------------------------------------------------- */
 
 nav#pages { display: flex; gap: 4px; margin-left: 22px; }

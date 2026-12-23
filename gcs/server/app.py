@@ -445,20 +445,29 @@ def start_offload(request: OffloadRequest) -> dict:
         global _offload_status
         try:
             def on_progress(index, total, transfer):
-                _offload_status["total"] = total
-                _offload_status["downloaded"] = index - (1 if transfer.skipped else 0)
+                if index == 1:
+                    _offload_status["total"] += total
                 if transfer.skipped:
                     _offload_status["skipped"] += 1
+                elif transfer.ok:
+                    _offload_status["downloaded"] += 1
                 _offload_status["bytes"] += transfer.transferred_bytes
 
-            result = client.download_session(
-                request.session, DATA_ROOT, on_progress=on_progress
-            )
-            _offload_status["complete"] = result.complete
-            _offload_status["downloaded"] = result.downloaded
-            _offload_status["skipped"] = result.skipped
-            _offload_status["failed"] = len(result.failed)
-            _offload_status["summary"] = result.summary()
+            # A flight split by a restart is several folders; fetch all of them.
+            parts = client.flight_parts(request.session)
+            _offload_status["parts"] = parts
+            results = [
+                client.download_session(part, DATA_ROOT, on_progress=on_progress)
+                for part in parts
+            ]
+            _offload_status["complete"] = all(r.complete for r in results)
+            _offload_status["downloaded"] = sum(r.downloaded for r in results)
+            _offload_status["skipped"] = sum(r.skipped for r in results)
+            _offload_status["failed"] = sum(len(r.failed) for r in results)
+            summary = "; ".join(r.summary() for r in results)
+            if len(parts) > 1:
+                summary = f"One flight in {len(parts)} folders ({', '.join(parts)}): {summary}"
+            _offload_status["summary"] = summary
         except Exception as e:
             _offload_status["error"] = str(e)
         finally:

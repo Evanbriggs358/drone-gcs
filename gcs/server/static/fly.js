@@ -115,6 +115,29 @@
       `Connected to <code>${endpoint}</code>.</span>`;
   }
 
+  function showCamera(camera) {
+    const banner = el("camera-banner");
+    const down = !!camera && !camera.ok;
+    banner.classList.toggle("hidden", !down);
+    if (down) {
+      banner.textContent =
+        `CAMERA NOT RESPONDING for ${Math.round(camera.down_s)} s: photos are being missed. ` +
+        `Trying to restart it (${camera.problem}). The drone is still flying its mission; ` +
+        `whether to carry on or land is your decision.`;
+    }
+    if (down && !fly.cameraDown) toast("Camera not responding", "bad");
+    if (!down && fly.cameraDown) toast("Camera working again", "good");
+    fly.cameraDown = down;
+  }
+
+  // What to show for photos, counting every folder of a flight split by a restart.
+  function photoCount(s) {
+    if (!s) return "—";
+    const missed = s.flight_missed ? ` (${s.flight_missed} missed)` : "";
+    const split = s.part > 1 ? ` · one flight in ${s.part} folders` : "";
+    return `${s.flight_captured}${missed}${split}`;
+  }
+
   // -- telemetry polling --------------------------------------------------
 
   function startPolling() {
@@ -149,6 +172,7 @@
     fly.lastFix = Date.now();
     fly.staleLevel = 0;
     showTelemetry(data);
+    showCamera(data.camera);
     updateDiagnostics(data);
     updateAircraft(data.vehicle);
     updateFlightControls(data.vehicle.mode, data.vehicle.armed);
@@ -203,7 +227,8 @@
 
   function showTelemetry(data) {
     const v = data.vehicle;
-    const s = data.session;
+    // After landing the session closes; keep showing its totals and failures.
+    const s = data.session || data.last_session;
     const panel = el("telemetry");
     panel.classList.remove("skeleton");
 
@@ -216,7 +241,7 @@
       ["Battery", batteryGauge(v.battery_remaining_pct, v.battery_v)],
       ["GPS", `${v.gps_fix} · ${v.satellites} sats`],
       ["Wind", v.wind_speed_ms != null ? `${v.wind_speed_ms.toFixed(1)} m/s` : "—"],
-      ["Photos", s ? `${s.captured}${s.failed ? ` (${s.failed} failed)` : ""}` : "—"],
+      ["Photos", photoCount(s)],
       ["HDOP", v.hdop == null ? "—" : v.hdop.toFixed(1)],
     ];
 
@@ -552,9 +577,10 @@
           el("btn-offload").disabled = false;
           toast("Offload failed.", "bad");
         } else {
-          panel.innerHTML = `<span style="color:var(--good)">${s.summary || "Offload complete."}</span>`;
+          const tone = s.complete ? "good" : "bad";
+          panel.innerHTML = `<span style="color:var(--${tone})">${s.summary || "Offload complete."}</span>`;
           el("btn-offload").disabled = false;
-          toast("Photo offload complete.", "good");
+          toast(s.complete ? "Photo offload complete." : "Offload finished with problems.", tone);
         }
       } catch {
         panel.innerHTML = '<span style="color:var(--bad)">Lost connection during offload.</span>';

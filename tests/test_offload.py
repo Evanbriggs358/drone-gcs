@@ -34,6 +34,9 @@ class StubClient(CompanionClient):
             raise CompanionError("simulated network failure")
 
         name = path.rsplit("/", 1)[-1]
+        if name == "manifest":
+            target.write_bytes(b"{}\n")
+            return 3
         data = self.contents.get(name)
         if data is None:
             raise CompanionError("not found")
@@ -145,6 +148,35 @@ class TestFailureHandling:
         assert result.failed and not result.complete
 
 
+class LogFails(StubClient):
+    """Photos arrive, the photo log never does."""
+
+    def _download_file(self, path, target, resume_from: int = 0) -> int:
+        if path.endswith("/manifest"):
+            raise CompanionError("connection reset")
+        return super()._download_file(path, target, resume_from)
+
+
+class TestPhotoLog:
+    def test_a_log_that_never_arrives_is_reported(self, tmp_path):
+        result = LogFails(dict(PHOTOS)).download_session("flight", tmp_path)
+        assert result.downloaded == 2 and not result.failed
+        assert not result.complete
+        assert "photo log FAILED" in result.summary()
+
+
+class TestSplitFlight:
+    def test_every_folder_of_the_flight_is_found_in_order(self, monkeypatch):
+        client = StubClient({})
+        monkeypatch.setattr(client, "sessions", lambda: [
+            {"name": "c", "flight": "a", "part": 2}, {"name": "b", "flight": "b", "part": 1},
+            {"name": "a", "flight": "a", "part": 1},
+        ])
+        assert client.flight_parts("c") == ["a", "c"]
+        assert client.flight_parts("b") == ["b"]
+        assert client.flight_parts("unknown") == ["unknown"]
+
+
 class TestSummary:
     def test_summary_counts_each_category(self):
         result = OffloadResult(session="f", destination=".")
@@ -167,3 +199,12 @@ class TestSummary:
 class TestDiscovery:
     def test_returns_none_when_nothing_answers(self):
         assert CompanionClient.discover(candidates=("http://127.0.0.1:1",), timeout=0.2) is None
+
+
+def test_empty_photo_is_reported_as_failed(tmp_path):
+    """A power cut can leave a zero-byte file; matching sizes must not hide it."""
+    client = StubClient({**PHOTOS, "IMG_0003.jpg": b""})
+    result = client.download_session("flight", tmp_path)
+    assert not result.complete
+    assert [t.name for t in result.failed] == ["IMG_0003.jpg"]
+    assert result.downloaded == 2

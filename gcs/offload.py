@@ -50,6 +50,9 @@ class OffloadResult:
     session: str
     destination: Path
     transfers: list[PhotoTransfer] = field(default_factory=list)
+    #: Set when the photo log did not arrive. Without it nobody can tell how many
+    #: photos were missed.
+    log_error: str | None = None
 
     @property
     def downloaded(self) -> int:
@@ -69,7 +72,7 @@ class OffloadResult:
 
     @property
     def complete(self) -> bool:
-        return not self.failed
+        return not self.failed and self.log_error is None
 
     def summary(self) -> str:
         megabytes = self.bytes_transferred / 1024**2
@@ -78,6 +81,8 @@ class OffloadResult:
             parts.append(f"{self.skipped} already present")
         if self.failed:
             parts.append(f"{len(self.failed)} FAILED")
+        if self.log_error:
+            parts.append("photo log FAILED")
         return f"{', '.join(parts)} ({megabytes:.1f} MB)"
 
 
@@ -274,15 +279,25 @@ class CompanionClient:
 
         result = OffloadResult(session=session, destination=destination)
 
+        for _ in range(attempts):
+            try:
+                self._download_file(
+                    f"/sessions/{session}/manifest", destination / "captures.jsonl"
+                )
+                result.log_error = None
+                break
+            except CompanionError as error:
+                # Not fatal: the images still matter. But it must be reported.
+                result.log_error = str(error)
+
         try:
-            self._download_file(
-                f"/sessions/{session}/manifest", destination / "captures.jsonl"
-            )
+            self._download_file(f"/sessions/{session}/plan", destination / "plan.json")
         except CompanionError:
-            # A missing manifest is not fatal; the images are what matter.
-            pass
+            pass  # only flights in AUTO have one, and the check works without it
 
         photos = self.photos(session)
+        if not photos and result.log_error and "404" in result.log_error:
+            result.log_error = None  # nothing was triggered, so there is no log
         for index, photo in enumerate(photos, start=1):
             transfer = self._transfer_photo(session, photo, images_dir, attempts)
             result.transfers.append(transfer)
@@ -291,6 +306,16 @@ class CompanionClient:
 
         return result
 
+    def flight_parts(self, session: str) -> list[str]:
+        """Every folder belonging to the same flight, in order.
+
+        A flight is split when the companion service restarts in mid-air.
+        """
+        sessions = self.sessions()
+        flight = {s["name"]: s.get("flight", s["name"]) for s in sessions}.get(session)
+        parts = [s for s in sessions if flight and s.get("flight", s["name"]) == flight]
+        return [s["name"] for s in sorted(parts, key=lambda s: s.get("part", 1))] or [session]
+
     def _transfer_photo(
         self, session: str, photo: dict, images_dir: Path, attempts: int
     ) -> PhotoTransfer:
@@ -298,6 +323,11 @@ class CompanionClient:
         expected = int(photo["bytes"])
         target = images_dir / name
         transfer = PhotoTransfer(name=name, expected_bytes=expected)
+
+        if expected == 0:
+            # Matching sizes would call this complete, but there is no photo in it.
+            transfer.error = "empty file on the drone, probably from a power cut"
+            return transfer
 
         if target.exists() and target.stat().st_size == expected:
             transfer.skipped = True

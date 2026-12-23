@@ -18,6 +18,8 @@ live status, never the imagery.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import shutil
 import threading
@@ -31,10 +33,21 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from ..link.state import VehicleState, apply_message
-from ..link.streams import TelemetryRequester
+from ..link.streams import AUTOPILOT, TelemetryRequester
 from .camera import Camera, open_camera
-from .capture import CameraFeedbackTrigger, CaptureService, CaptureSession, DistanceTrigger
+from .camera_guard import CameraBusy, GuardedCamera
+from .capture import (
+    CameraFeedbackTrigger,
+    CaptureService,
+    CaptureSession,
+    DistanceTrigger,
+    PhotoQueue,
+    TriggerEvent,
+)
+from .sessions import EarlierParts, find_interrupted, load_info
 from .terrain import SrtmTileCache, handle_terrain_request
+
+log = logging.getLogger(__name__)
 
 #: Where captured flights are stored on the Pi.
 PHOTO_ROOT = Path(os.environ.get("DRONE_PHOTO_ROOT", "/home/pi/flights"))
@@ -47,6 +60,10 @@ FC_BAUD = int(os.environ.get("DRONE_FC_BAUD", "921600"))
 #: Set when running off-hardware, so a laptop can exercise the service.
 USE_FAKE_CAMERA = os.environ.get("DRONE_FAKE_CAMERA", "").lower() in {"1", "true", "yes"}
 
+
+#: A jump in the autopilot's image numbers up to this size means lost triggers. A
+#: larger one, or a step backwards, means the flight controller restarted.
+MAX_LOST_TRIGGERS = 1000
 
 #: Reconnect if the aircraft says nothing for this long. Heartbeats come at 1 Hz.
 SILENT_LINK_S = 10.0
@@ -72,15 +89,30 @@ class CaptureWorker:
     capture, and the loop keeps running whether or not anything is listening.
     """
 
-    def __init__(self, camera: Camera) -> None:
-        self.camera = camera
+    def __init__(self, camera: Camera | None, reopen_camera=None, give_up=None) -> None:
+        self.guard = GuardedCamera(
+            camera, reopen_camera or (lambda: camera), give_up=give_up
+        )
         self.link_status = LinkStatus()
         self.vehicle = VehicleState()
         self.session: CaptureSession | None = None
         self.service: CaptureService | None = None
+        #: True if the current session was started by the aircraft, not a person.
+        self.session_automatic = False
+        self._was_armed = False
+        self._was_auto = False
+        self._heard_autopilot = False
+        #: The autopilot's image number on the last trigger seen, and its message.
+        self._last_image: tuple[int, str] | None = None
+        #: The survey last uploaded, kept with the photos of any flight in AUTO.
+        self.survey_plan: dict | None = None
+        self._idle_trigger = CameraFeedbackTrigger()
+        #: Kept after closing, so failures are still visible once it has landed.
+        self.last_session: CaptureSession | None = None
+        self.photos = PhotoQueue()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._link = None
         self._last_heard = 0.0
         self.terrain = SrtmTileCache()
@@ -91,6 +123,10 @@ class CaptureWorker:
         # need exclusive access, or the pump consumes the MISSION_REQUEST
         # messages they are waiting for and the transfer hangs until timeout.
         self._io_lock = threading.Lock()
+
+    @property
+    def camera(self) -> Camera | None:
+        return self.guard.camera
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -105,26 +141,165 @@ class CaptureWorker:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=5.0)
+        self.photos.flush(timeout_s=5.0)
 
     # -- sessions ----------------------------------------------------------
 
-    def begin_session(self, name: str | None, trigger_distance_m: float | None) -> CaptureSession:
+    def begin_session(
+        self,
+        name: str | None,
+        trigger_distance_m: float | None,
+        automatic: bool = False,
+        armed: bool = False,
+        earlier: EarlierParts | None = None,
+    ) -> CaptureSession:
         """Start recording a flight. Any previous session is closed first."""
         with self._lock:
-            session = CaptureSession(self.camera, PHOTO_ROOT, name=name)
+            session = CaptureSession(
+                self.guard, PHOTO_ROOT, name=name, armed=armed, earlier=earlier
+            )
             trigger = (
                 DistanceTrigger(trigger_distance_m)
                 if trigger_distance_m
                 else CameraFeedbackTrigger()
             )
+            self.end_session()
             self.session = session
             self.service = CaptureService(session, trigger)
+            self.session_automatic = automatic
             return session
 
-    def end_session(self) -> CaptureSession | None:
+    def end_session(self, wait_s: float = 0.0) -> CaptureSession | None:
+        """Stop recording. Photos already triggered are still taken and saved."""
         with self._lock:
             finished, self.session, self.service = self.session, None, None
-            return finished
+            if finished is not None:
+                self.last_session = finished
+                self.photos.finish(finished)
+        if finished is not None and wait_s:
+            self.photos.flush(wait_s)
+        return finished
+
+    def _begin_automatic_session(
+        self, reason: str, earlier: EarlierParts | None = None
+    ) -> CaptureSession:
+        session = self.begin_session(
+            None, None, automatic=True,
+            armed=self._was_armed or earlier is not None, earlier=earlier,
+        )
+        log.info("photo session %s started: %s", session.directory.name, reason)
+        return session
+
+    def _resume_flight(self) -> EarlierParts | None:
+        """The flight this service was on before it restarted, if there was one."""
+        try:
+            earlier = find_interrupted(PHOTO_ROOT)
+        except OSError:
+            log.exception("could not look for an interrupted flight")
+            return None
+        if earlier is not None and earlier.last_image_index is not None:
+            self._last_image = (earlier.last_image_index, "earlier part")
+        return earlier
+
+    def _follow_flight(self, heartbeat) -> None:
+        """Start a session when the aircraft arms, and close it when it disarms.
+
+        A session someone started by hand is left alone throughout: they may be
+        flying manually with distance triggering, and they decide when it ends.
+        """
+        from pymavlink import mavutil
+
+        armed = bool(heartbeat.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        auto = armed and heartbeat.custom_mode == _ALLOWED_MODES["AUTO"]
+        was_armed, self._was_armed = self._was_armed, armed
+        was_auto, self._was_auto = self._was_auto, auto
+        first, self._heard_autopilot = not self._heard_autopilot, True
+
+        if armed and not was_armed:
+            # Replaces an automatic session left over from triggers on the bench,
+            # so test shots are not mixed into the flight.
+            if first and self.session is not None and self.session_automatic:
+                # A trigger beat this heartbeat after a restart in mid-air.
+                self.session.mark_armed()
+            elif self.session is None or self.session_automatic:
+                # Already armed the first time it is heard: this service started
+                # in mid-air, so look for the flight it was on.
+                earlier = self._resume_flight() if first else None
+                self._begin_automatic_session(
+                    f"continuing flight {earlier.info.flight} after a restart"
+                    if earlier else "aircraft armed",
+                    earlier,
+                )
+        elif auto and not was_auto:
+            if self.session is None:
+                self._begin_automatic_session("aircraft entered AUTO")
+        elif was_armed and not armed:
+            if self.session is not None and self.session_automatic:
+                self.end_session()
+
+        if auto and not was_auto and self.session and self.survey_plan:
+            self.session.save_plan(self.survey_plan)
+
+    def _is_duplicate(self, event: TriggerEvent) -> bool:
+        """True if this trigger was already announced by the other camera message."""
+        return (
+            event.image_index is not None
+            and self._last_image is not None
+            and self._last_image[0] == event.image_index
+            and self._last_image[1] not in (event.source, "earlier part")
+        )
+
+    def _find_lost_triggers(self, session: CaptureSession, event: TriggerEvent) -> list[int]:
+        """Use the autopilot's image numbers to spot triggers that never arrived.
+
+        It counts every photo it triggers, whether or not the Pi was listening, so
+        a jump shows what was lost while the link was down or the service restarted.
+        """
+        if event.image_index is None:
+            return []
+        last, self._last_image = self._last_image, (event.image_index, event.source)
+        if last is None:
+            return []
+        step = (event.image_index - last[0]) % 65536  # it is sent as 16 bits
+        if 1 < step <= MAX_LOST_TRIGGERS:
+            return [(last[0] + n) % 65536 for n in range(1, step)]
+        if last[1] == "earlier part" and step != 1:
+            # Its numbering started again, so this is not the interrupted flight.
+            log.warning("image numbers restarted: treating this as a new flight")
+            session.separate()
+        return []
+
+    def _handle_photos(self, msg) -> None:
+        """Everything about photos for one message. Never raises.
+
+        A full disk or a camera fault must not take down the flight controller
+        link along with the photos.
+        """
+        try:
+            # Held throughout so a session started by hand at the same moment is
+            # not replaced. Photos themselves are taken on another thread.
+            with self._lock:
+                if msg.get_type() == "HEARTBEAT" and msg.get_srcComponent() == AUTOPILOT:
+                    self._follow_flight(msg)
+
+                trigger = self.service.trigger if self.service else self._idle_trigger
+                event = trigger.feed(msg)
+                if event is None or self._is_duplicate(event):
+                    return
+                # A photo with no session is a photo lost, so make one.
+                session = self.session or self._begin_automatic_session(
+                    "camera triggered with no session",
+                    None if self._heard_autopilot else self._resume_flight(),
+                )
+                lost = self._find_lost_triggers(session, event)
+                self.photos.submit(session, event)  # first: this one is urgent
+                if lost:
+                    self.photos.submit_lost(
+                        session, lost,
+                        "the trigger never reached the Pi (link down or restarting)",
+                    )
+        except Exception:  # noqa: BLE001
+            log.exception("photo handling failed")
 
     # -- loop --------------------------------------------------------------
 
@@ -209,15 +384,31 @@ class CaptureWorker:
                 if msg.get_type() == "TERRAIN_REQUEST":
                     handle_terrain_request(msg, self.terrain, self._link)
 
-            service = self.service
-            if service is not None:
-                service.handle_message(msg)
+            self._handle_photos(msg)
 
 
 # -- web layer -------------------------------------------------------------
 
 app = FastAPI(title="drone-gcs companion", docs_url=None, redoc_url=None)
-worker = CaptureWorker(open_camera(fake=USE_FAKE_CAMERA))
+def _restart_service() -> None:
+    """End this process so systemd starts a fresh one, which rejoins the flight.
+
+    Does nothing when run by hand, where nothing would start it again. The aircraft
+    is not affected: it flies the mission from its own memory.
+    """
+    if os.environ.get("INVOCATION_ID"):  # set by systemd
+        log.error("the camera could not be recovered: restarting the service")
+        worker.photos.flush(timeout_s=3.0)
+        os._exit(1)
+
+
+# The real camera is opened in the background, so that the page and telemetry
+# still come up, with a warning, when it is missing or broken.
+worker = CaptureWorker(
+    open_camera(fake=True) if USE_FAKE_CAMERA else None,
+    reopen_camera=lambda: open_camera(fake=USE_FAKE_CAMERA),
+    give_up=_restart_service,
+)
 
 
 _mdns_info = None
@@ -262,6 +453,7 @@ def _unregister_mdns() -> None:
 def _startup() -> None:
     PHOTO_ROOT.mkdir(parents=True, exist_ok=True)
     _register_mdns()
+    _load_plan()
     worker.start()
 
 
@@ -350,11 +542,18 @@ def health() -> dict:
 
 @app.get("/preview")
 def camera_preview() -> Response:
-    """A single low-res JPEG frame from the camera."""
+    """A single low-res JPEG frame from the camera. Not while armed.
+
+    A preview holds the camera, which would cost survey photos.
+    """
+    if worker.vehicle.armed:
+        raise HTTPException(503, "no preview while armed: the camera is kept for photos")
     try:
-        jpeg = worker.camera.capture_preview_bytes()
+        jpeg = worker.guard.capture_preview_bytes()
         return Response(content=jpeg, media_type="image/jpeg",
                         headers={"Cache-Control": "no-store"})
+    except CameraBusy as error:
+        raise HTTPException(503, str(error))
     except Exception as error:
         raise HTTPException(500, f"preview capture failed: {error}")
 
@@ -363,9 +562,9 @@ def camera_preview() -> Response:
 def status() -> dict:
     """Live vehicle state and capture progress."""
     vehicle = worker.vehicle
-    session = worker.session
     return {
         "link": asdict(worker.link_status),
+        "camera": worker.guard.status(),
         "vehicle": {
             "armed": vehicle.armed,
             "mode": vehicle.mode,
@@ -385,16 +584,29 @@ def status() -> dict:
             "mission_seq": vehicle.mission_current_seq,
             "messages": vehicle.messages[-20:],
         },
-        "session": None
-        if session is None
-        else {
-            "name": session.directory.name,
-            "captured": session.stats.captured,
-            "failed": session.stats.failed,
-            "triggers": session.stats.triggers,
-            "elapsed_s": round(session.stats.elapsed_s, 1),
-            "last_error": session.stats.last_error,
-        },
+        "session": _session_summary(worker.session),
+        "last_session": _session_summary(worker.last_session),
+    }
+
+
+def _session_summary(session: CaptureSession | None) -> dict | None:
+    if session is None:
+        return None
+    return {
+        "name": session.directory.name,
+        "captured": session.stats.captured,
+        "failed": session.stats.failed,
+        "triggers": session.stats.triggers,
+        "elapsed_s": round(session.stats.elapsed_s, 1),
+        "last_error": session.stats.last_error,
+        "pending": session.stats.pending,
+        # Totals for the whole flight, including folders from before a restart.
+        "flight": session.info.flight,
+        "part": session.info.part,
+        "flight_captured": session.stats.captured
+        + (session.earlier.captured if session.earlier else 0),
+        "flight_missed": session.stats.failed
+        + (session.earlier.missed if session.earlier else 0),
     }
 
 
@@ -406,7 +618,7 @@ def start_session(request: SessionRequest) -> dict:
 
 @app.post("/session/stop")
 def stop_session() -> dict:
-    session = worker.end_session()
+    session = worker.end_session(wait_s=5.0)
     if session is None:
         raise HTTPException(409, "no session running")
     return {
@@ -422,7 +634,8 @@ def preflight(mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
     from ..link.preflight import run_preflight
 
     usage = shutil.disk_usage(PHOTO_ROOT if PHOTO_ROOT.exists() else Path.home())
-    camera_ok = not isinstance(worker.camera, type(None))
+    camera = worker.guard.status()
+    camera_ok = worker.camera is not None and camera["ok"]
 
     report = run_preflight(
         worker.vehicle,
@@ -434,7 +647,7 @@ def preflight(mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
             else f"No link to the flight controller: {worker.link_status.error or 'not connected'}"
         ),
         camera_ready=camera_ok,
-        camera_detail=f"{type(worker.camera).__name__} ready",
+        camera_detail=camera["problem"] or f"{type(worker.camera).__name__} ready",
         free_disk_gb=usage.free / 1024**3,
         estimated_photos=estimated_photos,
     )
@@ -502,6 +715,8 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
     if problems:
         raise HTTPException(502, "mission readback did not match: " + "; ".join(problems))
 
+    _remember_plan(request)
+
     result = {
         "items": len(items),
         "trigger_distance_m": request.trigger_distance_m,
@@ -515,6 +730,33 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
     result["failsafes"] = _set_failsafes(request.altitude_m, request.ground_speed_ms, request.terrain)
 
     return result
+
+
+def _plan_file() -> Path:
+    return PHOTO_ROOT / "survey_plan.json"
+
+
+def _remember_plan(request: MissionRequest) -> None:
+    """Keep the survey so photos can be checked against what was planned.
+
+    On disk as well, so it survives this service restarting during the flight.
+    """
+    worker.survey_plan = {
+        "waypoints": [list(w) for w in request.waypoints],
+        "altitude_m": request.altitude_m,
+        "trigger_distance_m": request.trigger_distance_m,
+    }
+    try:
+        _plan_file().write_text(json.dumps(worker.survey_plan), encoding="utf-8")
+    except OSError:
+        log.exception("could not save the survey plan")
+
+
+def _load_plan() -> None:
+    try:
+        worker.survey_plan = json.loads(_plan_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
 
 
 def _upload_fence(request: MissionRequest) -> dict:
@@ -728,9 +970,10 @@ def list_sessions() -> list[dict]:
     if not PHOTO_ROOT.is_dir():
         return []
     sessions = []
-    for directory in sorted(PHOTO_ROOT.iterdir(), reverse=True):
-        if not directory.is_dir():
-            continue
+    folders = [(d, load_info(d)) for d in PHOTO_ROOT.iterdir() if d.is_dir()]
+    # Newest first, by our own count: the Pi's clock can be wrong.
+    folders.sort(key=lambda f: (f[1].number if f[1] else 0, f[0].name), reverse=True)
+    for directory, info in folders:
         images = directory / "images"
         photos = sorted(images.glob("*.jpg")) if images.is_dir() else []
         sessions.append({
@@ -739,6 +982,8 @@ def list_sessions() -> list[dict]:
             "bytes": sum(p.stat().st_size for p in photos),
             "active": worker.session is not None
             and worker.session.directory.name == directory.name,
+            "flight": info.flight if info else directory.name,
+            "part": info.part if info else 1,
         })
     return sessions
 
@@ -771,6 +1016,14 @@ def get_manifest(name: str) -> FileResponse:
     if not path.is_file():
         raise HTTPException(404, "no manifest for this session")
     return FileResponse(path, media_type="application/x-ndjson")
+
+
+@app.get("/sessions/{name}/plan")
+def get_plan(name: str) -> FileResponse:
+    path = _session_dir(name) / "plan.json"
+    if not path.is_file():
+        raise HTTPException(404, "no survey plan for this session")
+    return FileResponse(path, media_type="application/json")
 
 
 def _session_dir(name: str) -> Path:

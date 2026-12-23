@@ -154,8 +154,15 @@ class PiCameraModule3:
         return stream.getvalue()
 
     def close(self) -> None:
-        self._camera.stop()
-        self._camera.close()
+        # After a capture has hung, stop() would wait behind it forever. This
+        # clears the queue; picamera2 provides it for a dislodged camera cable.
+        cancel = getattr(self._camera, "cancel_all_and_flush", None)
+        try:
+            if cancel is not None:
+                cancel()
+            self._camera.stop()
+        finally:
+            self._camera.close()
 
 
 def open_camera(fake: bool = False, **kwargs) -> Camera:

@@ -34,10 +34,14 @@ class _FakeWorker:
     """Minimal stand-in for CaptureWorker, enough for the HTTP layer."""
 
     def __init__(self, camera, photo_root: Path):
+        from gcs.companion.camera_guard import GuardedCamera
+
         self.camera = camera
+        self.guard = GuardedCamera(camera, lambda: camera)
         self.link_status = _FakeLinkStatus()
         self.vehicle = _make_vehicle()
         self.session = None
+        self.last_session = None
         self.service = None
         self._photo_root = photo_root
 
@@ -51,7 +55,7 @@ class _FakeWorker:
         self.session = session
         return session
 
-    def end_session(self):
+    def end_session(self, wait_s=0.0):
         finished, self.session, self.service = self.session, None, None
         return finished
 
