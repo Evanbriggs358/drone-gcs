@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from ..link.state import VehicleState, apply_message
+from ..link.streams import TelemetryRequester
 from .camera import Camera, open_camera
 from .capture import CameraFeedbackTrigger, CaptureService, CaptureSession, DistanceTrigger
 from .terrain import SrtmTileCache, handle_terrain_request
@@ -45,6 +46,14 @@ FC_BAUD = int(os.environ.get("DRONE_FC_BAUD", "921600"))
 
 #: Set when running off-hardware, so a laptop can exercise the service.
 USE_FAKE_CAMERA = os.environ.get("DRONE_FAKE_CAMERA", "").lower() in {"1", "true", "yes"}
+
+
+#: Reconnect if the aircraft says nothing for this long. Heartbeats come at 1 Hz.
+SILENT_LINK_S = 10.0
+
+
+def _raise_link_closed() -> None:
+    raise ConnectionError("the flight controller link was closed")
 
 
 @dataclass
@@ -73,7 +82,9 @@ class CaptureWorker:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._link = None
+        self._last_heard = 0.0
         self.terrain = SrtmTileCache()
+        self.telemetry = TelemetryRequester()
 
         # Only one thread may read the MAVLink connection at a time. The capture
         # pump reads continuously; request-driven protocols like mission upload
@@ -121,23 +132,39 @@ class CaptureWorker:
         from pymavlink import mavutil
 
         if FC_ENDPOINT.startswith(("tcp:", "udp:", "tcpin:")):
-            return mavutil.mavlink_connection(FC_ENDPOINT)
+            link = mavutil.mavlink_connection(FC_ENDPOINT)
+            # By default pymavlink ignores a cleanly closed socket and spins on
+            # it forever, so a restarted MAVLink router would never be noticed.
+            link.handle_eof = _raise_link_closed
+            return link
         return mavutil.mavlink_connection(FC_ENDPOINT, baud=FC_BAUD)
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
                 self._link = self._connect()
+                self.telemetry.reset()
                 self._link.wait_heartbeat(timeout=10)
                 self.link_status.connected = True
                 self.link_status.error = None
                 self._pump()
             except Exception as error:  # noqa: BLE001 — reconnect forever
-                self.link_status.connected = False
-                self.link_status.error = str(error)
+                self._drop_link(str(error))
                 # A serial cable does not usually fail, but if it does the
                 # service must recover on its own; nobody can SSH in mid-flight.
                 self._stop.wait(3.0)
+
+    def _drop_link(self, reason: str) -> None:
+        """Close the link so the next attempt gets the port to itself."""
+        with self._io_lock:
+            self.link_status.connected = False
+            self.link_status.error = reason
+            link, self._link = self._link, None
+            if link is not None:
+                try:
+                    link.close()
+                except Exception:  # noqa: BLE001 — it is already broken
+                    pass
 
     @contextmanager
     def exclusive_link(self):
@@ -150,11 +177,23 @@ class CaptureWorker:
         with self._io_lock:
             if self._link is None or not self.link_status.connected:
                 raise RuntimeError("no link to the flight controller")
-            yield self._link
+            try:
+                yield self._link
+            finally:
+                # Messages read by the caller were not seen by the pump.
+                self._last_heard = time.monotonic()
+                self.telemetry.resume()
 
     def _pump(self) -> None:
+        self._last_heard = time.monotonic()
         while not self._stop.is_set():
             with self._io_lock:
+                # First, so these still run when the link has gone quiet.
+                if time.monotonic() - self._last_heard > SILENT_LINK_S:
+                    raise TimeoutError(
+                        f"nothing heard from the flight controller for {SILENT_LINK_S:.0f} s"
+                    )
+                self.telemetry.update(self._link)
                 msg = self._link.recv_match(blocking=True, timeout=0.5)
                 if msg is None:
                     continue
@@ -162,7 +201,9 @@ class CaptureWorker:
                     continue
 
                 self.link_status.messages_received += 1
-                self.link_status.last_message_s = time.monotonic()
+                self._last_heard = time.monotonic()
+                self.link_status.last_message_s = self._last_heard
+                self.telemetry.note(msg)
                 apply_message(self.vehicle, msg)
 
                 if msg.get_type() == "TERRAIN_REQUEST":
