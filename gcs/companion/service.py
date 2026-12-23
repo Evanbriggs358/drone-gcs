@@ -115,6 +115,8 @@ class CaptureWorker:
         self._lock = threading.RLock()
         self._link = None
         self._last_heard = 0.0
+        #: Parameter values the flight controller has reported.
+        self._params: dict[str, float] = {}
         self.terrain = SrtmTileCache()
         self.telemetry = TelemetryRequester()
 
@@ -359,6 +361,29 @@ class CaptureWorker:
                 self._last_heard = time.monotonic()
                 self.telemetry.resume()
 
+    def read_param(self, name: str, timeout_s: float = 3.0) -> float | None:
+        """Ask the flight controller for one parameter. Reads only, never writes.
+
+        The capture loop picks up the answer, so no camera trigger is missed
+        while waiting. None if there is no link or no answer.
+        """
+        self._params.pop(name, None)
+        deadline = time.monotonic() + timeout_s
+        ask_at = 0.0
+        while time.monotonic() < deadline:
+            if time.monotonic() >= ask_at:
+                with self._io_lock:
+                    if self._link is None or not self.link_status.connected:
+                        return None
+                    self._link.mav.param_request_read_send(
+                        self._link.target_system, AUTOPILOT, name.encode(), -1
+                    )
+                ask_at = time.monotonic() + 1.0
+            if name in self._params:
+                return self._params[name]
+            time.sleep(0.02)
+        return None
+
     def _pump(self) -> None:
         self._last_heard = time.monotonic()
         while not self._stop.is_set():
@@ -380,6 +405,9 @@ class CaptureWorker:
                 self.link_status.last_message_s = self._last_heard
                 self.telemetry.note(msg)
                 apply_message(self.vehicle, msg)
+
+                if msg.get_type() == "PARAM_VALUE" and msg.get_srcComponent() == AUTOPILOT:
+                    self._params[msg.param_id.strip("\x00")] = msg.param_value
 
                 if msg.get_type() == "TERRAIN_REQUEST":
                     handle_terrain_request(msg, self.terrain, self._link)
@@ -636,6 +664,11 @@ def preflight(mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
     usage = shutil.disk_usage(PHOTO_ROOT if PHOTO_ROOT.exists() else Path.home())
     camera = worker.guard.status()
     camera_ok = worker.camera is not None and camera["ok"]
+    try:
+        cam_auto_only = worker.read_param("CAM_AUTO_ONLY")
+    except Exception:  # noqa: BLE001 — a failing link must not hide the other checks
+        log.exception("could not read CAM_AUTO_ONLY")
+        cam_auto_only = None
 
     report = run_preflight(
         worker.vehicle,
@@ -650,6 +683,7 @@ def preflight(mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
         camera_detail=camera["problem"] or f"{type(worker.camera).__name__} ready",
         free_disk_gb=usage.free / 1024**3,
         estimated_photos=estimated_photos,
+        cam_auto_only=cam_auto_only,
     )
 
     reasons = _simulated_reasons()

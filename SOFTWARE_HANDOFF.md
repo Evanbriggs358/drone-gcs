@@ -156,8 +156,9 @@ so it is never powered from two sources.
 5. **Flight controller link:** run `python -m gcs.companion` and check `/health` and
    `/status`. If data is corrupted or drops at 921600, try 460800 on both ends.
 6. **Trigger test:** set the camera parameters, take the drone outside with props off, set
-   `CAM1_TRIGG_DIST` to about 5, and walk it around. Photos should appear with correct
-   positions. Set it back to 0 afterwards.
+   `CAM_AUTO_ONLY` to 0 (otherwise nothing triggers outside AUTO) and `CAM1_TRIGG_DIST` to
+   about 5, and walk it around. Photos should appear with correct positions. Afterwards set
+   `CAM1_TRIGG_DIST` back to 0 and `CAM_AUTO_ONLY` back to 1.
 7. **Install the systemd service** and confirm it starts by itself after a reboot.
 8. **Then add mavlink-router,** so Mission Planner and the service can share the link.
    Get the direct serial link working first.
@@ -171,6 +172,7 @@ Set these in Mission Planner, with Evan's approval:
 | `CAM1_TYPE` | 1 (Servo) | Without a camera type, no trigger messages are sent |
 | `SERVO9_FUNCTION` | 10 (Camera Trigger) | The servo type needs an output. Nothing is wired to it. Confirm S9 is unused |
 | `AUTO_OPTIONS` | 2 | Lets AUTO take off without raising the throttle |
+| `CAM_AUTO_ONLY` | 1 for surveys, **0 for the walk test** | Stops distance triggers outside AUTO, so an early RTL does not keep taking photos. Defaults to 0. Pre-flight warns if it is not 1 |
 | `RTL_ALT_M` | Above the tallest obstacle, below the fence ceiling | Defaults to 15 m. Called `RTL_ALT`, in cm, before 4.7 |
 
 ArduCopter 4.7 renamed many parameters and changed units from cm to m. Check names against

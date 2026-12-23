@@ -89,6 +89,7 @@ def run_preflight(
     camera_detail: str = "",
     free_disk_gb: float | None = None,
     estimated_photos: int = 0,
+    cam_auto_only: float | None = None,
     limits: PreflightLimits | None = None,
 ) -> PreflightReport:
     """Evaluate every gate and return a single verdict."""
@@ -128,6 +129,7 @@ def run_preflight(
             camera_detail or ("Camera detected" if camera_ready else "Camera not detected"),
         )
     )
+    checks.append(_check_cam_auto_only(cam_auto_only))
     checks.append(_check_disk(free_disk_gb, estimated_photos))
     if not stale:
         checks.append(_check_sensor_health(state))
@@ -245,6 +247,19 @@ def _check_sensor_health(state: VehicleState) -> Check:
         "Sensor health", False,
         f"Unhealthy: {', '.join(names)} — ArduPilot will refuse to arm",
     )
+
+
+def _check_cam_auto_only(value: float | None) -> Check:
+    """A warning, not a blocker: the cost is unwanted photos, not safety."""
+    name = "Photos only in AUTO"
+    if value is None:
+        return Check(name, False, "CAM_AUTO_ONLY could not be read from the flight "
+                     "controller; it should be 1 for a survey", Severity.WARNING)
+    if value != 1:
+        return Check(name, False, f"CAM_AUTO_ONLY is {value:g}, want 1 for a survey — an "
+                     "early RTL would keep taking photos (0 is right only for the walk test)",
+                     Severity.WARNING)
+    return Check(name, True, "CAM_AUTO_ONLY is 1")
 
 
 def _check_disk(free_gb: float | None, estimated_photos: int) -> Check:

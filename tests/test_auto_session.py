@@ -645,3 +645,62 @@ def test_no_preview_while_armed(monkeypatch):
     with pytest.raises(_svc.HTTPException) as refused:
         _svc.camera_preview()
     assert refused.value.status_code == 503
+
+
+# -- reading a setting --------------------------------------------------------
+
+
+class ParamLink:
+    """Answers a parameter read, after another device answers wrongly."""
+
+    target_system = 1
+
+    def __init__(self, value=1.0, ignore=0):
+        self.value, self.ignore = value, ignore
+        self.sent, self.inbox = [], []
+        self.mav = self
+
+    def __getattr__(self, name):
+        raise AssertionError(f"only a read is allowed, not {name}")
+
+    def param_request_read_send(self, system, component, name, index):
+        self.sent.append((system, component, name, index))
+        if len(self.sent) > self.ignore:
+            for component, value in ((154, 9.0), (1, self.value)):
+                self.inbox.append(Msg(kind="PARAM_VALUE", component=component,
+                                      param_id="CAM_AUTO_ONLY", param_value=value))
+            self.inbox.append(trigger(1))
+
+    def recv_match(self, **_):
+        time.sleep(0.005)
+        return self.inbox.pop(0) if self.inbox else None
+
+
+@pytest.fixture()
+def pumping(worker, monkeypatch):
+    def start(link):
+        monkeypatch.setattr(Msg, "get_srcSystem", lambda self: 1, raising=False)
+        monkeypatch.setattr(worker.telemetry, "update", lambda link: None)
+        monkeypatch.setattr(worker.telemetry, "note", lambda msg: None)
+        worker._link = link
+        worker.link_status.connected = True
+        threading.Thread(target=worker._pump, daemon=True).start()
+        return worker
+
+    yield start
+    worker._stop.set()
+
+
+def test_reading_a_setting_does_not_cost_a_photo(pumping):
+    worker = pumping(ParamLink(value=1.0, ignore=1))  # the first request goes missing
+    assert worker.read_param("CAM_AUTO_ONLY") == 1.0
+    until(lambda: worker.session and worker.session.stats.captured == 1)
+
+
+def test_a_setting_that_is_never_answered_is_unknown(pumping):
+    worker = pumping(ParamLink(ignore=99))
+    assert worker.read_param("CAM_AUTO_ONLY", timeout_s=0.2) is None
+
+
+def test_a_setting_cannot_be_read_without_a_link(worker):
+    assert worker.read_param("CAM_AUTO_ONLY") is None

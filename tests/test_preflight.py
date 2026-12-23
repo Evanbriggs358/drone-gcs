@@ -41,6 +41,7 @@ def report(state=None, **kwargs):
         camera_ready=True,
         free_disk_gb=64.0,
         estimated_photos=200,
+        cam_auto_only=1.0,
     )
     return run_preflight(state or healthy_state(), **{**defaults, **kwargs})
 
@@ -212,3 +213,16 @@ class TestLimits:
         lenient = PreflightLimits(min_satellites=6)
         assert not run_preflight(state, mission_waypoint_count=1, limits=strict).ready_to_arm
         assert run_preflight(state, mission_waypoint_count=1, limits=lenient).ready_to_arm
+
+
+class TestPhotosOnlyInAuto:
+    def test_one_passes(self):
+        assert find(report(cam_auto_only=1.0), "Photos only in AUTO").passed
+
+    @pytest.mark.parametrize("value, words", [(0.0, "is 0, want 1"), (None, "could not be read")])
+    def test_anything_else_warns_without_blocking(self, value, words):
+        rep = report(cam_auto_only=value)
+        check = find(rep, "Photos only in AUTO")
+        assert not check.passed and words in check.detail
+        assert check.severity is Severity.WARNING
+        assert rep.ready_to_arm
