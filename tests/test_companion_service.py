@@ -48,8 +48,7 @@ class _FakeWorker:
         from gcs.companion.terrain import SrtmTileCache
         self.terrain = SrtmTileCache(photo_root / "_srtm")
 
-    def reported_param(self, name):
-        return None
+    aircraft = "unknown"
 
     def begin_session(self, name, trigger_distance_m):
         from gcs.companion.capture import CaptureSession

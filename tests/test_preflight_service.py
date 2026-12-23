@@ -11,9 +11,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from pymavlink import mavutil
+from pymavlink.generator.mavcrc import x25crc
 
 from gcs.companion.camera import FakeCamera
 from gcs.companion.camera_guard import GuardedCamera
+from gcs.link.param_error import ParamError, parse_param_error
 
 _svc = importlib.import_module("gcs.companion.service")
 
@@ -56,6 +59,8 @@ class Aircraft:
         self.settings = {**SETTINGS, **settings}
         if simulator:
             self.settings["SIM_SPEEDUP"] = 1
+        #: Reply to a request for a parameter this aircraft does not have.
+        self.no_such_param = lambda name: None
         self.mission, self.lose, self.silent = list(mission), lose, silent
         self.inbox, self.beats, self.closed, self.next_beat = [], [heartbeat()], False, 0.0
 
@@ -72,6 +77,8 @@ class Aircraft:
         name = name.decode()
         if name in self.settings:
             self._answer(Msg(kind="PARAM_VALUE", param_id=name, param_value=self.settings[name]))
+        elif reply := self.no_such_param(name):
+            self._answer(reply)
 
     def mission_request_list_send(self, *_):
         self._answer(Msg(kind="MISSION_COUNT", count=len(self.mission), mission_type=0))
@@ -121,6 +128,7 @@ def connect(tmp_path, monkeypatch):
         monkeypatch.setattr(_svc, "worker", worker)
         monkeypatch.setattr(_svc, "PHOTO_ROOT", tmp_path)
         monkeypatch.setattr(_svc, "SIMULATOR_ANSWER_S", 0.1)
+        monkeypatch.setattr(_svc, "ASK_IF_SIMULATOR_EVERY_S", 0.02)
         monkeypatch.setattr(worker, "_connect", lambda: aircraft)
         monkeypatch.setattr(worker.telemetry, "update", lambda link: None)
         worker.start()
@@ -340,31 +348,106 @@ def test_a_test_photo_that_arrives_late_is_cleared_next_time(connect, tmp_path):
 # -- simulated or real ---------------------------------------------------------
 
 
+#: What a flight controller really sends for a parameter it does not have, recorded
+#: from ArduCopter answering a request for NO_SUCH_THING.
+RECORDED = bytes.fromhex(
+    "fd150000020101590100ffffff004e4f5f535543485f5448494e4700000001f494"
+)
+
+
+def param_error(name="SIM_SPEEDUP", error=1, system=1, component=1, damage=False):
+    """The same reply about another parameter, decoded by the pymavlink in use."""
+    frame = bytearray(RECORDED[:-2])
+    frame[5], frame[6], frame[30] = system, component, error
+    frame[14:30] = name.encode().ljust(16, b"\0")
+    frame += x25crc(bytes(frame[1:]) + b"\xd1").crc.to_bytes(2, "little")
+    if damage:
+        frame[20] ^= 1
+    return mavutil.mavlink.MAVLink(None).decode(frame)
+
+
+def settle(worker, expected):
+    deadline = time.monotonic() + 1
+    while worker.aircraft != expected and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return worker.aircraft
+
+
+def shown(plan=PLAN):
+    """What the page is told, by all three routes, and the pre-flight line about it."""
+    client = TestClient(_svc.app)
+    report = client.post("/preflight", json={"plan": plan}).json()
+    told = {report["aircraft"], *(client.get(p).json()["aircraft"] for p in ("/health", "/status"))}
+    assert len(told) == 1
+    line = next(c for c in report["checks"] if c["name"] == "Real or simulated")
+    return told.pop(), line
+
+
+def test_the_installed_pymavlink_can_be_used_to_read_the_reply():
+    """It does not know this message, so this proves that we can read it anyway."""
+    msg = mavutil.mavlink.MAVLink(None).decode(bytearray(RECORDED))
+    assert parse_param_error(msg) == ParamError(1, 1, "NO_SUCH_THING", 1)
+    assert parse_param_error(param_error(name="SIXTEEN_LETTERS_")).name == "SIXTEEN_LETTERS_"
+    assert parse_param_error(param_error(damage=True)) is None
+    assert parse_param_error(heartbeat()) is None
+
+
 @pytest.mark.parametrize("endpoint", ["/dev/serial0", "tcp:127.0.0.1:5760", "udp:0.0.0.0:14550"])
-def test_a_real_aircraft_is_never_labelled_a_simulation(connect, monkeypatch, endpoint):
+def test_real_only_after_it_says_the_parameter_does_not_exist(connect, monkeypatch, endpoint):
     monkeypatch.setattr(_svc, "FC_ENDPOINT", endpoint)
     monkeypatch.setattr(_svc, "SIMULATOR", False)
-    connect(Aircraft())
-    run()
+    aircraft = Aircraft()
+    aircraft.no_such_param = param_error
+    assert settle(connect(aircraft), "real") == "real"  # without running pre-flight
+    state, line = shown()
+    assert state == "real" and line["passed"]
     assert _svc._simulated_reasons() == []
 
 
-def test_a_simulator_is_labelled_by_the_setting_or_by_its_own_answer(connect, monkeypatch):
+def test_a_silent_answer_is_unknown_and_warns(connect, monkeypatch):
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
     connect(Aircraft())
+    state, line = shown()
+    assert state == "unknown"
+    assert not line["passed"] and not line["blocking"] and "Unknown" in line["detail"]
+
+
+@pytest.mark.parametrize("reply", [
+    {"name": "WP_SPD"}, {"error": 3}, {"system": 2}, {"component": 154}, {"damage": True},
+], ids=str)
+def test_any_other_reply_is_still_unknown(connect, monkeypatch, reply):
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    aircraft = Aircraft()
+    aircraft.no_such_param = lambda name: param_error(**{"name": name, **reply})
+    connect(aircraft)
+    assert shown()[0] == "unknown"
+
+
+def test_the_answer_is_forgotten_when_the_link_drops(connect, monkeypatch):
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    aircraft = Aircraft()
+    aircraft.no_such_param = param_error
+    worker = connect(aircraft)
+    assert settle(worker, "real") == "real"
+    worker._drop_link("unplugged")
+    assert worker.aircraft == "unknown"
+
+
+@pytest.mark.parametrize("camera", [PiCamera, FakeCamera])
+def test_a_simulator_is_labelled_by_its_own_answer(connect, monkeypatch, camera):
+    """Including a real Pi pointed at a simulator, with the setting forgotten."""
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    connect(Aircraft(simulator=True), camera())
+    state, line = shown()
+    assert state == "simulator"
+    assert not line["passed"] and "Simulated" in line["detail"]
+    assert "the flight controller is a simulator, not an aircraft" in _svc._simulated_reasons()
+
+
+def test_a_simulator_is_labelled_by_the_setting(connect, monkeypatch):
     monkeypatch.setattr(_svc, "SIMULATOR", True)
-    assert "simulator" in _svc._simulated_reasons()[0]
-    monkeypatch.setattr(_svc, "SIMULATOR", False)
-    connect(Aircraft(simulator=True), FakeCamera())
-    run()
-    assert len(_svc._simulated_reasons()) == 2  # the camera, and the aircraft
-
-
-def test_a_simulator_with_a_real_camera_is_still_labelled(connect, monkeypatch):
-    """A real Pi pointed at a simulator, with the setting forgotten."""
-    monkeypatch.setattr(_svc, "SIMULATOR", False)
-    connect(Aircraft(simulator=True), PiCamera())
-    run()
-    assert _svc._simulated_reasons() == ["the flight controller is a simulator, not an aircraft"]
+    connect(Aircraft())
+    assert shown()[0] == "simulator"
 
 
 def test_the_address_announced_is_one_others_can_reach(monkeypatch):

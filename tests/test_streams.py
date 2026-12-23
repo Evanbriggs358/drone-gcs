@@ -49,7 +49,10 @@ class FakeLink:
         self.sent: list[tuple] = []
         self.messages = list(messages)
         self.closed = False
-        self.mav = SimpleNamespace(command_long_send=lambda *a: self.sent.append(a))
+        self.mav = SimpleNamespace(
+            command_long_send=lambda *a: self.sent.append(a),
+            param_request_read_send=lambda *_: None,
+        )
 
     def requested(self) -> set[str]:
         return {mavlink.mavlink_map[a[4]].msgname for a in self.sent}

@@ -94,6 +94,7 @@ def run_preflight(
     free_disk_gb: float | None = None,
     estimated_photos: int = 0,
     settings: Mapping[str, float | None] | None = None,
+    aircraft: str | None = None,
     limits: PreflightLimits | None = None,
 ) -> PreflightReport:
     """Evaluate every gate and return a single verdict.
@@ -101,11 +102,14 @@ def run_preflight(
     ``mission_problem`` says why the mission stored on the aircraft is not the one
     to fly. ``settings`` holds the parameters in :data:`SETTINGS` as read from the
     aircraft, with None for any that did not answer. Leave it out only where they were
-    deliberately not read; the checks on them are then skipped.
+    deliberately not read; the checks on them are then skipped. ``aircraft`` is
+    "real", "simulator" or "unknown"; leave it out to skip that check.
     """
     limits = limits or PreflightLimits()
     checks: list[Check] = []
 
+    if aircraft is not None:
+        checks.append(_check_aircraft(aircraft))
     checks.append(_check_link(state, limits))
 
     # Everything below reads values the vehicle last reported. If the link has
@@ -148,6 +152,17 @@ def run_preflight(
         checks.append(_check_sensor_health(state))
 
     return PreflightReport(checks)
+
+
+def _check_aircraft(aircraft: str) -> Check:
+    if aircraft == "real":
+        return Check("Real or simulated", True, "Real: the flight controller says it is "
+                     "not a simulator")
+    if aircraft == "simulator":
+        return Check("Real or simulated", False, "Simulated. These results describe a "
+                     "simulation, not your drone", Severity.WARNING)
+    return Check("Real or simulated", False, "Unknown: the flight controller has not said "
+                 "whether it is real or a simulator. Treat it as real", Severity.WARNING)
 
 
 def _check_link(state: VehicleState, limits: PreflightLimits) -> Check:

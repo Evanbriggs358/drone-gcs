@@ -32,6 +32,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from ..link.param_error import DOES_NOT_EXIST, parse_param_error
 from ..link.state import VehicleState, apply_message
 from ..link.streams import AUTOPILOT, TelemetryRequester
 from .camera import Camera, open_camera
@@ -64,8 +65,12 @@ USE_FAKE_CAMERA = os.environ.get("DRONE_FAKE_CAMERA", "").lower() in {"1", "true
 SIMULATOR = os.environ.get("DRONE_SIMULATOR", "").lower() in {"1", "true", "yes"}
 
 
-#: How long to wait for the answer only a simulator gives. Long enough to ask twice.
-SIMULATOR_ANSWER_S = 1.5
+#: Only a simulator has this parameter. A real aircraft says it does not exist.
+SIMULATOR_PARAM = "SIM_SPEEDUP"
+#: How often to ask, until there is an answer.
+ASK_IF_SIMULATOR_EVERY_S = 1.0
+#: How long pre-flight waits for the answer. Long enough to ask more than once.
+SIMULATOR_ANSWER_S = 2.5
 
 #: A jump in the autopilot's image numbers up to this size means lost triggers. A
 #: larger one, or a step backwards, means the flight controller restarted.
@@ -145,6 +150,9 @@ class CaptureWorker:
         #: The mission as reported: "count", and then each item by number.
         self._mission_replies: dict = {}
         self._query_lock = threading.Lock()
+        #: The aircraft itself said it does not have SIMULATOR_PARAM.
+        self._says_real = False
+        self._asked_if_simulator = float("-inf")
         self.terrain = SrtmTileCache()
         self.telemetry = TelemetryRequester()
 
@@ -381,6 +389,7 @@ class CaptureWorker:
         with self._io_lock:
             self.link_status.connected = False
             self.link_status.error = reason
+            self._forget_aircraft()  # something else may answer next time
             link, self._link = self._link, None
             if link is not None:
                 try:
@@ -406,9 +415,50 @@ class CaptureWorker:
                 self._last_heard = time.monotonic()
                 self.telemetry.resume()
 
-    def reported_param(self, name: str) -> float | None:
-        """The last value heard for a parameter, without asking for it."""
-        return self._params.get(name)
+    @property
+    def aircraft(self) -> str:
+        """"simulator", "real" or "unknown". Silence is never taken as an answer."""
+        if SIMULATOR or SIMULATOR_PARAM in self._params:
+            return "simulator"
+        return "real" if self._says_real else "unknown"
+
+    def wait_for_aircraft(self, timeout_s: float) -> str:
+        """Give the aircraft a moment to say what it is."""
+        deadline = time.monotonic() + timeout_s
+        while self.aircraft == "unknown" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.aircraft
+
+    def _forget_aircraft(self) -> None:
+        self._says_real = False
+        self._params.pop(SIMULATOR_PARAM, None)
+        self._asked_if_simulator = float("-inf")
+
+    def _ask_if_simulator(self, link) -> None:
+        """Keep asking until there is an answer. Reads only."""
+        now = time.monotonic()
+        if (self.aircraft == "unknown"
+                and now - self._asked_if_simulator >= ASK_IF_SIMULATOR_EVERY_S):
+            self._asked_if_simulator = now
+            link.mav.param_request_read_send(
+                link.target_system, AUTOPILOT, SIMULATOR_PARAM.encode(), -1
+            )
+
+    def _note_missing_param(self, msg, link) -> bool:
+        """Handle a "does not exist" reply. True if the message was one of those.
+
+        pymavlink cannot say who sent it, so the usual checks do not apply to it.
+        """
+        reply = parse_param_error(msg)
+        if reply is None:
+            return False
+        if (
+            (reply.system, reply.component) == (link.target_system, AUTOPILOT)
+            and reply.name == SIMULATOR_PARAM
+            and reply.error == DOES_NOT_EXIST
+        ):
+            self._says_real = True
+        return True
 
     def read_param(self, name: str, timeout_s: float = 3.0) -> float | None:
         """Ask the flight controller for one parameter. Reads only, never writes.
@@ -499,8 +549,9 @@ class CaptureWorker:
                         f"nothing heard from the flight controller for {SILENT_LINK_S:.0f} s"
                     )
                 self.telemetry.update(self._link)
+                self._ask_if_simulator(self._link)
                 msg = self._link.recv_match(blocking=True, timeout=0.5)
-                if msg is None:
+                if msg is None or self._note_missing_param(msg, self._link):
                     continue
                 if msg.get_srcSystem() != self._link.target_system:
                     continue
@@ -668,24 +719,36 @@ def _simulated_reasons() -> list[str]:
     themselves reveals that, so it has to be stated outright.
     """
     reasons = []
-    if USE_FAKE_CAMERA or type(worker.camera).__name__ == "FakeCamera":
+    if _camera_is_fake():
         reasons.append("the camera is simulated, not a real Pi Camera")
-    if SIMULATOR or worker.reported_param("SIM_SPEEDUP") is not None:
+    if worker.aircraft == "simulator":
         reasons.append("the flight controller is a simulator, not an aircraft")
     return reasons
+
+
+def _camera_is_fake() -> bool:
+    return USE_FAKE_CAMERA or type(worker.camera).__name__ == "FakeCamera"
+
+
+def _what_is_real() -> dict:
+    """For the page's banner. No reasons does not mean real: see "aircraft"."""
+    reasons = _simulated_reasons()
+    return {
+        "aircraft": worker.aircraft,
+        "camera_is_fake": _camera_is_fake(),
+        "simulated": bool(reasons),
+        "simulated_reasons": reasons,
+    }
 
 
 @app.get("/health")
 def health() -> dict:
     """Everything the pre-flight checklist needs to know about the Pi."""
     usage = shutil.disk_usage(PHOTO_ROOT if PHOTO_ROOT.exists() else Path.home())
-    reasons = _simulated_reasons()
     return {
         "service": "ok",
         "camera": type(worker.camera).__name__,
-        "camera_is_fake": USE_FAKE_CAMERA or type(worker.camera).__name__ == "FakeCamera",
-        "simulated": bool(reasons),
-        "simulated_reasons": reasons,
+        **_what_is_real(),
         "fc_endpoint": FC_ENDPOINT,
         "free_disk_gb": round(usage.free / 1024**3, 1),
         "total_disk_gb": round(usage.total / 1024**3, 1),
@@ -718,6 +781,7 @@ def status() -> dict:
     """Live vehicle state and capture progress."""
     vehicle = worker.vehicle
     return {
+        **_what_is_real(),
         "link": asdict(worker.link_status),
         "camera": worker.guard.status(),
         "vehicle": {
@@ -783,18 +847,6 @@ def stop_session() -> dict:
     }
 
 
-def _ask_if_simulator() -> bool:
-    """Ask the aircraft itself, in case DRONE_SIMULATOR was forgotten.
-
-    Only a simulator has this parameter. A real aircraft stays silent, so it costs a
-    short wait each time; a simulator is only asked once.
-    """
-    return (
-        worker.reported_param("SIM_SPEEDUP") is not None
-        or worker.read_param("SIM_SPEEDUP", SIMULATOR_ANSWER_S) is not None
-    )
-
-
 def _test_camera(simulator: bool) -> tuple[bool, str, str | None]:
     """Take a real photo. Returns whether it worked, what to say, and any warning."""
     if worker.vehicle.armed:
@@ -856,8 +908,10 @@ def preflight(request: PreflightRequest) -> dict:
     from ..link.preflight import SETTINGS, run_preflight
 
     usage = shutil.disk_usage(PHOTO_ROOT if PHOTO_ROOT.exists() else Path.home())
-    simulator = not worker.vehicle.armed and _ask_if_simulator()
-    camera_ok, camera_detail, camera_warning = _test_camera(simulator)
+    aircraft = worker.aircraft
+    if worker.link_status.connected and not worker.vehicle.armed:
+        aircraft = worker.wait_for_aircraft(SIMULATOR_ANSWER_S)
+    camera_ok, camera_detail, camera_warning = _test_camera(aircraft == "simulator")
     settings, waypoints, mission_problem = {}, 0, "The mission could not be read"
     try:
         if worker.vehicle.armed:
@@ -886,14 +940,13 @@ def preflight(request: PreflightRequest) -> dict:
         free_disk_gb=usage.free / 1024**3,
         estimated_photos=request.estimated_photos,
         settings=settings,
+        aircraft=aircraft,
     )
 
-    reasons = _simulated_reasons()
     return {
         "ready_to_arm": report.ready_to_arm,
         "summary": report.summary(),
-        "simulated": bool(reasons),
-        "simulated_reasons": reasons,
+        **_what_is_real(),
         "checks": [
             {
                 "name": c.name,

@@ -146,7 +146,9 @@ def test_the_message_loop_drives_sessions(worker, monkeypatch, tmp_path):
 
     worker._link = SimpleNamespace(
         target_system=1, recv_match=recv_match,
-        mav=SimpleNamespace(command_long_send=lambda *_: None),
+        mav=SimpleNamespace(
+            command_long_send=lambda *_: None, param_request_read_send=lambda *_: None
+        ),
     )
     worker._pump()
     assert worker.photos.flush(10)

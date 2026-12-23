@@ -59,7 +59,7 @@
       }
       el("in-companion").value = data.url;
       const h = data.health;
-      setSimulatorBanner(h.simulated, h.simulated_reasons, h.fc_endpoint);
+      setAircraftBanner(h);
       setLink(
         `Connected to ${data.url} — ${h.camera}, ${h.free_disk_gb} GB free, ` +
         `flight controller ${h.link.connected ? "up" : "DOWN"}.`,
@@ -82,7 +82,7 @@
     }
     stopPolling();
     setLink("Not connected.", "muted");
-    setSimulatorBanner(false);
+    setAircraftBanner(null);
     el("telemetry").classList.add("skeleton");
     renderSkeleton();
     el("preflight").innerHTML = "";
@@ -102,17 +102,13 @@
     node.className = `link-status ${tone}`;
   }
 
-  function setSimulatorBanner(simulated, reasons, endpoint) {
+  function setAircraftBanner(data) {
     const banner = el("sim-banner");
-    if (!simulated) {
-      banner.classList.add("hidden");
-      return;
-    }
-    banner.classList.remove("hidden");
-    banner.innerHTML =
-      `<b>SIMULATION — THIS IS NOT A REAL AIRCRAFT.</b> ` +
-      `<span>Every reading below describes a simulation: ${reasons.join("; ")}.` +
-      `${endpoint ? ` Connected to <code>${endpoint}</code>.` : ""}</span>`;
+    const say = data && Rules.aircraftBanner(data);
+    banner.classList.toggle("hidden", !say);
+    if (!say) return;
+    banner.querySelector("b").textContent = say.title;
+    banner.querySelector("span").textContent = say.text;
   }
 
   function showCamera(camera) {
@@ -171,6 +167,7 @@
 
     fly.lastFix = Date.now();
     fly.staleLevel = 0;
+    setAircraftBanner(data);
     showTelemetry(data);
     showCamera(data.camera);
     updateDiagnostics(data);
@@ -469,13 +466,9 @@
       return;
     }
 
-    setSimulatorBanner(report.simulated, report.simulated_reasons, "");
+    setAircraftBanner(report);
 
     panel.innerHTML =
-      (report.simulated
-        ? '<p class="check warn"><b>Simulated aircraft</b><span>These results ' +
-          'describe a simulation, not your drone.</span></p>'
-        : "") +
       `<p class="preflight-summary ${report.ready_to_arm ? "good" : "bad"}">
          ${report.summary}
        </p>` +
