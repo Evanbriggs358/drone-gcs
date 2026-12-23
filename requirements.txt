@@ -18,6 +18,9 @@ pillow>=10.0
 fastapi>=0.115
 uvicorn[standard]>=0.32
 
+# --- Discovery: mDNS service browsing and registration ---
+zeroconf>=0.131
+
 # picamera2 is Raspberry Pi only and is installed on the Pi, not here.
 # The geotagging and validation code is deliberately hardware-independent so it
 # can be developed and tested on any machine.

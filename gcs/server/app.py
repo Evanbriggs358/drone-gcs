@@ -9,13 +9,19 @@ beyond localhost by default.
 
 from __future__ import annotations
 
+import json as _json
+import logging
 import os
+import re
 import statistics
+import threading
+import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -30,7 +36,9 @@ from ..planning import (
 )
 from ..link.fence import build_fence, build_fence_around_waypoints, contains
 from ..offload import CompanionClient, CompanionError
-from ..processing.odm import find_products
+from ..processing.odm import find_products, run_reconstruction, stream_reconstruction, Progress, ReconstructionError
+
+log = logging.getLogger(__name__)
 
 #: Root holding one folder per reconstruction. Override with DRONE_DATA_DIR.
 DATA_ROOT = Path(os.environ.get("DRONE_DATA_DIR", r"C:\DroneData\samples"))
@@ -178,8 +186,6 @@ def get_stats(project: str) -> dict:
 @app.get("/api/projects/{project}/shots")
 def get_shots(project: str) -> list:
     """Camera positions from the reconstruction, sorted by capture time."""
-    import json as _json
-
     project_dir = (DATA_ROOT / project).resolve()
     if not str(project_dir).startswith(str(DATA_ROOT.resolve())):
         raise HTTPException(400, "invalid project")
@@ -211,6 +217,9 @@ class PlanRequest(BaseModel):
     #: Hold the entire flight inside the drawn boundary, turn overshoot included.
     #: On by default: a drawn boundary usually means real obstacles.
     keep_inside: bool = True
+
+    #: Expected wind speed for endurance adjustment.
+    wind_speed_ms: float = Field(default=0.0, ge=0, le=30)
 
     # -- aircraft, for endurance analysis --
     all_up_weight_kg: float = Field(default=1.6, gt=0.2, le=25)
@@ -278,6 +287,17 @@ def make_plan(request: PlanRequest) -> dict:
     except ValueError as error:
         raise HTTPException(400, str(error))
 
+    wind_endurance = None
+    wind_batteries = None
+    if request.wind_speed_ms > 0 and plan.endurance_min is not None:
+        gs = request.ground_speed_ms
+        w = request.wind_speed_ms
+        headwind_airspeed = gs + w
+        tailwind_airspeed = max(0.1, gs - w)
+        avg_power = (airframe.power_w(headwind_airspeed) + airframe.power_w(tailwind_airspeed)) / 2
+        wind_endurance = battery.usable_energy_wh / avg_power * 60.0
+        wind_batteries = (plan.duration_min) / wind_endurance
+
     # Preview the geofence the aircraft will be given, so the boundary is
     # visible while planning rather than a surprise after upload.
     ceiling = request.altitude_m + 30.0
@@ -324,9 +344,188 @@ def make_plan(request: PlanRequest) -> dict:
             "best_survey_speed_ms": round(plan.best_survey_speed_ms, 1),
             "calibrated": request.measured_hover_min is not None,
             "resolved_heading_deg": round(plan.resolved_heading_deg, 1),
+            "wind_speed_ms": round(request.wind_speed_ms, 1),
+            "wind_endurance_min": round(wind_endurance, 1) if wind_endurance else None,
+            "wind_batteries_needed": round(wind_batteries, 2) if wind_batteries else None,
+            "footprint_across_m": round(camera.footprint_m(request.altitude_m)[0], 2),
+            "footprint_along_m": round(camera.footprint_m(request.altitude_m)[1], 2),
         },
         "warnings": plan.warnings,
     }
+
+
+# -- survey sites ----------------------------------------------------------
+
+SITES_DIR = DATA_ROOT / "_sites"
+
+_SAFE_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,58}[a-zA-Z0-9]$")
+
+
+class SiteSave(BaseModel):
+    name: str = Field(min_length=2, max_length=60)
+    polygon: list[tuple[float, float]] = Field(min_length=3)
+    altitude_m: float = Field(gt=0, le=500)
+    front_overlap: float = Field(default=0.70, ge=0, lt=1)
+    side_overlap: float = Field(default=0.70, ge=0, lt=1)
+    ground_speed_ms: float = Field(default=8.0, gt=0, le=30)
+    heading_deg: float = 0.0
+    auto_heading: bool = False
+    pattern: str = "nadir"
+    keep_inside: bool = True
+    all_up_weight_kg: float = Field(default=1.6, gt=0.2, le=25)
+    measured_hover_min: float | None = None
+    wind_speed_ms: float = Field(default=0.0, ge=0, le=30)
+    companion_url: str = ""
+
+
+def _site_file(name: str) -> Path:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", name.strip()).strip("-").lower()
+    if not slug:
+        raise HTTPException(400, "invalid site name")
+    return SITES_DIR / f"{slug}.json"
+
+
+@app.get("/api/sites")
+def list_sites() -> list[dict]:
+    if not SITES_DIR.is_dir():
+        return []
+    sites = []
+    for f in sorted(SITES_DIR.glob("*.json")):
+        try:
+            sites.append(_json.loads(f.read_text()))
+        except (ValueError, OSError):
+            continue
+    return sites
+
+
+@app.post("/api/sites")
+def save_site(request: SiteSave) -> dict:
+    SITES_DIR.mkdir(parents=True, exist_ok=True)
+    data = request.model_dump()
+    path = _site_file(request.name)
+    path.write_text(_json.dumps(data, indent=2))
+    return data
+
+
+@app.delete("/api/sites/{name}")
+def delete_site(name: str) -> dict:
+    path = _site_file(name)
+    if not path.is_file():
+        raise HTTPException(404, "site not found")
+    path.unlink()
+    return {"deleted": name}
+
+
+# -- offload and reconstruction --------------------------------------------
+
+_offload_status: dict | None = None
+_reconstruct_status: dict | None = None
+
+
+class OffloadRequest(BaseModel):
+    session: str
+
+
+@app.post("/api/offload")
+def start_offload(request: OffloadRequest) -> dict:
+    """Download photos from the companion to the local data directory."""
+    global _offload_status
+    client = _require_companion()
+
+    if _offload_status and _offload_status.get("running"):
+        raise HTTPException(409, "an offload is already running")
+
+    _offload_status = {"running": True, "session": request.session,
+                       "downloaded": 0, "skipped": 0, "failed": 0,
+                       "total": 0, "bytes": 0, "complete": False, "error": None}
+
+    import threading
+
+    def run():
+        global _offload_status
+        try:
+            def on_progress(index, total, transfer):
+                _offload_status["total"] = total
+                _offload_status["downloaded"] = index - (1 if transfer.skipped else 0)
+                if transfer.skipped:
+                    _offload_status["skipped"] += 1
+                _offload_status["bytes"] += transfer.transferred_bytes
+
+            result = client.download_session(
+                request.session, DATA_ROOT, on_progress=on_progress
+            )
+            _offload_status["complete"] = result.complete
+            _offload_status["downloaded"] = result.downloaded
+            _offload_status["skipped"] = result.skipped
+            _offload_status["failed"] = len(result.failed)
+            _offload_status["summary"] = result.summary()
+        except Exception as e:
+            _offload_status["error"] = str(e)
+        finally:
+            _offload_status["running"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+    return _offload_status
+
+
+@app.get("/api/offload/status")
+def offload_status() -> dict:
+    if _offload_status is None:
+        return {"running": False}
+    return _offload_status
+
+
+class ReconstructRequest(BaseModel):
+    project: str
+
+
+@app.post("/api/reconstruct")
+def start_reconstruct(request: ReconstructRequest) -> dict:
+    """Start an ODM reconstruction for a project."""
+    global _reconstruct_status
+
+    if _reconstruct_status and _reconstruct_status.get("running"):
+        raise HTTPException(409, "a reconstruction is already running")
+
+    project_dir = (DATA_ROOT / request.project).resolve()
+    images_dir = project_dir / "images"
+    if not images_dir.is_dir():
+        raise HTTPException(404, "no images folder for this project")
+
+    _reconstruct_status = {"running": True, "project": request.project,
+                           "stage": None, "description": "Starting",
+                           "percent": 0, "complete": False, "error": None}
+
+    import threading
+
+    def run():
+        global _reconstruct_status
+        try:
+            def on_progress(progress: Progress):
+                _reconstruct_status["stage"] = progress.stage
+                _reconstruct_status["description"] = progress.description
+                _reconstruct_status["percent"] = progress.percent
+
+            run_reconstruction(
+                str(DATA_ROOT), request.project, on_progress=on_progress
+            )
+            _reconstruct_status["complete"] = True
+            _reconstruct_status["percent"] = 100
+            _reconstruct_status["description"] = "Done"
+        except Exception as e:
+            _reconstruct_status["error"] = str(e)
+        finally:
+            _reconstruct_status["running"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+    return _reconstruct_status
+
+
+@app.get("/api/reconstruct/status")
+def reconstruct_status() -> dict:
+    if _reconstruct_status is None:
+        return {"running": False}
+    return _reconstruct_status
 
 
 # -- companion computer ----------------------------------------------------
@@ -336,10 +535,162 @@ def make_plan(request: PlanRequest) -> dict:
 # and these endpoints are a thin proxy onto it. Keeping that boundary explicit
 # stops the ground station quietly assuming a link it does not have.
 
-_companion: dict[str, CompanionClient | None] = {"client": None}
+
+class TelemetryRecorder:
+    """Append-only JSONL writer for black-box telemetry recording."""
+
+    def __init__(self, data_root: Path) -> None:
+        self._dir = data_root / "_telemetry"
+        self._handle = None
+        self._path: Path | None = None
+
+    @property
+    def is_recording(self) -> bool:
+        return self._handle is not None
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    def start(self) -> Path:
+        self.stop()
+        self._dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self._path = self._dir / f"{stamp}.jsonl"
+        self._handle = self._path.open("a", encoding="utf-8")
+        return self._path
+
+    def record(self, data: dict) -> None:
+        if self._handle is None:
+            return
+        try:
+            entry = {"t": datetime.now(timezone.utc).isoformat(), **data}
+            self._handle.write(_json.dumps(entry, default=str) + "\n")
+            self._handle.flush()
+        except OSError:
+            pass
+
+    def stop(self) -> Path | None:
+        path = self._path
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+        self._handle = None
+        self._path = None
+        return path
+
+    def list_recordings(self) -> list[dict]:
+        if not self._dir.is_dir():
+            return []
+        recordings = []
+        for f in sorted(self._dir.glob("*.jsonl"), reverse=True):
+            stat = f.stat()
+            recordings.append({
+                "filename": f.name,
+                "bytes": stat.st_size,
+                "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            })
+        return recordings
+
+
+_recorder = TelemetryRecorder(DATA_ROOT)
+
+
+class CompanionManager:
+    """Holds the companion client and auto-reconnects in the background."""
+
+    RECONNECT_INTERVAL = 5.0
+
+    def __init__(self) -> None:
+        self.client: CompanionClient | None = None
+        self.url: str | None = None
+        self._reconnecting = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def connect(self, url: str | None = None) -> tuple[CompanionClient, dict]:
+        self.stop_reconnect()
+        if url:
+            client = CompanionClient(url)
+        else:
+            client = CompanionClient.discover()
+            if client is None:
+                raise LookupError(
+                    "Could not find the companion computer. Check the Pi is "
+                    "powered and on the same network, or give its address directly."
+                )
+        health = client.health()
+        self.client = client
+        self.url = client.base_url
+        self._reconnecting = False
+        self._start_watchdog()
+        return client, health
+
+    def disconnect(self) -> None:
+        self.stop_reconnect()
+        self.client = None
+        self.url = None
+        self._reconnecting = False
+
+    def stop_reconnect(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+
+    @property
+    def is_reconnecting(self) -> bool:
+        return self._reconnecting
+
+    def _start_watchdog(self) -> None:
+        self.stop_reconnect()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._watchdog, name="companion-watchdog", daemon=True
+        )
+        self._thread.start()
+
+    def _watchdog(self) -> None:
+        while not self._stop.is_set():
+            self._stop.wait(self.RECONNECT_INTERVAL)
+            if self._stop.is_set():
+                return
+            client = self.client
+            if client is None and self.url:
+                self._try_reconnect()
+            elif client is not None:
+                try:
+                    client.health()
+                    self._reconnecting = False
+                except CompanionError:
+                    log.info("companion health check failed, will reconnect")
+                    self.client = None
+                    self._reconnecting = True
+
+    def _try_reconnect(self) -> None:
+        url = self.url
+        if not url:
+            return
+        self._reconnecting = True
+        try:
+            client = CompanionClient(url)
+            client.health()
+            self.client = client
+            self._reconnecting = False
+            log.info("reconnected to companion at %s", url)
+        except CompanionError:
+            pass
+
+
+_manager = CompanionManager()
 
 if os.environ.get("DRONE_COMPANION_URL"):
-    _companion["client"] = CompanionClient(os.environ["DRONE_COMPANION_URL"])
+    try:
+        _manager.connect(os.environ["DRONE_COMPANION_URL"])
+    except (CompanionError, LookupError):
+        _manager.url = os.environ["DRONE_COMPANION_URL"]
 
 
 class CompanionConnect(BaseModel):
@@ -350,56 +701,73 @@ class MissionUpload(BaseModel):
     waypoints: list[tuple[float, float]]
     altitude_m: float
     trigger_distance_m: float
+    ground_speed_ms: float = 8.0
+    terrain: bool = False
     home: tuple[float, float] | None = None
-    #: The drawn boundary, which becomes the geofence exactly.
     boundary: list[tuple[float, float]] | None = None
 
 
 def _require_companion() -> CompanionClient:
-    client = _companion["client"]
+    client = _manager.client
     if client is None:
-        raise HTTPException(503, "not connected to the companion computer")
+        msg = "not connected to the companion computer"
+        if _manager.is_reconnecting:
+            msg += " (reconnecting…)"
+        raise HTTPException(503, msg)
     return client
 
 
 @app.post("/api/companion/connect")
 def companion_connect(request: CompanionConnect) -> dict:
     """Attach to the Pi, by address or by looking for it on the network."""
-    client = CompanionClient(request.url) if request.url else CompanionClient.discover()
-    if client is None:
-        raise HTTPException(
-            404,
-            "Could not find the companion computer. Check the Pi is powered and "
-            "on the same network, or give its address directly.",
-        )
     try:
-        health = client.health()
+        client, health = _manager.connect(request.url)
+    except LookupError as error:
+        raise HTTPException(404, str(error))
     except CompanionError as error:
         raise HTTPException(502, f"companion unreachable: {error}")
-
-    _companion["client"] = client
+    _recorder.start()
     return {"url": client.base_url, "health": health}
 
 
 @app.post("/api/companion/disconnect")
 def companion_disconnect() -> dict:
-    _companion["client"] = None
+    _manager.disconnect()
+    _recorder.stop()
     return {"connected": False}
 
 
 @app.get("/api/companion/status")
 def companion_status() -> dict:
     """Live vehicle state. Polled by the map; a dropout is expected, not fatal."""
-    client = _companion["client"]
+    client = _manager.client
     if client is None:
-        return {"connected": False}
+        result: dict = {"connected": False}
+        if _manager.url:
+            result["url"] = _manager.url
+        if _manager.is_reconnecting:
+            result["reconnecting"] = True
+        return result
     try:
         status = client.status()
     except CompanionError as error:
-        # A lost link is normal out at the far end of a survey. Report it
-        # plainly rather than raising; the aircraft is flying the mission itself.
-        return {"connected": False, "error": str(error), "url": client.base_url}
-    return {"connected": True, "url": client.base_url, **status}
+        return {"connected": False, "error": str(error), "url": client.base_url,
+                "reconnecting": _manager.is_reconnecting}
+    result = {"connected": True, "url": client.base_url, **status}
+    _recorder.record(result)
+    return result
+
+
+@app.get("/api/companion/preview")
+def companion_preview() -> Response:
+    """A single low-res JPEG frame from the Pi camera."""
+    client = _require_companion()
+    try:
+        jpeg = client.preview()
+        return Response(content=jpeg, media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
+    except CompanionError as error:
+        raise HTTPException(502, str(error))
 
 
 @app.get("/api/companion/preflight")
@@ -421,9 +789,57 @@ def companion_mission(request: MissionUpload) -> dict:
             request.trigger_distance_m,
             list(request.home) if request.home else None,
             [list(v) for v in request.boundary] if request.boundary else None,
+            request.ground_speed_ms,
+            terrain=request.terrain,
         )
     except CompanionError as error:
         raise HTTPException(502, str(error))
+
+
+class ModeChange(BaseModel):
+    mode: str
+
+
+class ArmDisarm(BaseModel):
+    arm: bool
+    force: bool = False
+
+
+@app.post("/api/companion/mode")
+def companion_mode(request: ModeChange) -> dict:
+    """Switch flight mode on the aircraft: AUTO, LOITER, RTL, LAND, BRAKE."""
+    client = _require_companion()
+    try:
+        return client.set_mode(request.mode)
+    except CompanionError as error:
+        raise HTTPException(502, str(error))
+
+
+@app.post("/api/companion/arm")
+def companion_arm(request: ArmDisarm) -> dict:
+    """Arm or disarm the aircraft motors."""
+    client = _require_companion()
+    try:
+        if request.arm:
+            return client.arm(force=request.force)
+        return client.disarm(force=request.force)
+    except CompanionError as error:
+        raise HTTPException(502, str(error))
+
+
+@app.get("/api/telemetry/recordings")
+def list_recordings() -> list[dict]:
+    return _recorder.list_recordings()
+
+
+@app.get("/api/telemetry/recordings/{filename}")
+def get_recording(filename: str) -> FileResponse:
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(400, "invalid filename")
+    path = DATA_ROOT / "_telemetry" / filename
+    if not path.is_file():
+        raise HTTPException(404, "recording not found")
+    return FileResponse(path, media_type="application/x-ndjson")
 
 
 @app.get("/files/{project}/{path:path}")

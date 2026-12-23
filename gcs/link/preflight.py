@@ -129,6 +129,8 @@ def run_preflight(
         )
     )
     checks.append(_check_disk(free_disk_gb, estimated_photos))
+    if not stale:
+        checks.append(_check_sensor_health(state))
 
     return PreflightReport(checks)
 
@@ -213,6 +215,36 @@ def _check_mission(waypoint_count: int) -> Check:
     if waypoint_count <= 0:
         return Check("Mission", False, "No mission loaded")
     return Check("Mission", True, f"{waypoint_count} waypoints loaded and verified")
+
+
+_SENSOR_NAMES = {
+    0: "Gyro", 1: "Accel", 2: "Compass", 3: "Baro",
+    5: "GPS", 10: "3D Accel2", 11: "3D Gyro2",
+    15: "Compass2", 22: "Compass3", 24: "Pre-arm",
+    26: "EKF", 27: "AHRS",
+}
+
+
+def _check_sensor_health(state: VehicleState) -> Check:
+    if state.sensors_enabled == 0:
+        return Check(
+            "Sensor health", False,
+            "No sensor data received yet", Severity.WARNING,
+        )
+    if state.sensors_all_healthy:
+        return Check("Sensor health", True, "All sensors healthy")
+
+    unhealthy = state.unhealthy_sensor_bits
+    names = []
+    for bit, name in _SENSOR_NAMES.items():
+        if unhealthy & (1 << bit):
+            names.append(name)
+    if not names:
+        names.append(f"bits 0x{unhealthy:04x}")
+    return Check(
+        "Sensor health", False,
+        f"Unhealthy: {', '.join(names)} — ArduPilot will refuse to arm",
+    )
 
 
 def _check_disk(free_gb: float | None, estimated_photos: int) -> Check:

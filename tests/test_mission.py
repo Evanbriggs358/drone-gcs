@@ -13,6 +13,8 @@ from gcs.link.mission import (
     CMD_RTL,
     CMD_TAKEOFF,
     CMD_WAYPOINT,
+    FRAME_RELATIVE,
+    FRAME_TERRAIN,
     MissionItem,
     build_mission,
     diff_missions,
@@ -159,3 +161,26 @@ class TestDiff:
             for i in sent
         ]
         assert diff_missions(sent, stored) == []
+
+
+class TestTerrainFrame:
+    def test_default_uses_relative_frame(self):
+        items = build_mission(a_plan(), home=HOME)
+        waypoints = [i for i in items if i.command == CMD_WAYPOINT and i.seq > 0]
+        assert all(i.frame == FRAME_RELATIVE for i in waypoints)
+
+    def test_terrain_flag_uses_terrain_frame(self):
+        items = build_mission(a_plan(), home=HOME, terrain=True)
+        takeoff = items[1]
+        assert takeoff.frame == FRAME_TERRAIN
+        waypoints = [i for i in items if i.command == CMD_WAYPOINT and i.seq > 0]
+        assert all(i.frame == FRAME_TERRAIN for i in waypoints)
+
+    def test_home_slot_stays_relative(self):
+        items = build_mission(a_plan(), home=HOME, terrain=True)
+        assert items[0].frame == FRAME_RELATIVE
+
+    def test_cam_trigg_and_rtl_stay_relative(self):
+        items = build_mission(a_plan(), home=HOME, terrain=True)
+        non_nav = [i for i in items if i.command in (CMD_CAM_TRIGG_DIST, CMD_RTL)]
+        assert all(i.frame == FRAME_RELATIVE for i in non_nav)

@@ -4,8 +4,8 @@ Ground station for a 7-inch Deadcat autonomous mapping platform. Replaces an
 SSH/terminal workflow with a laptop app that plans a mission, uploads it, monitors
 the flight live, offloads the imagery, and produces an orthomosaic and 3D model.
 
-Status: **implemented and proven in simulation.** The software track is complete;
-hardware bring-up is blocked on the aircraft.
+Status: **implemented and proven in simulation.** All ground-station software is
+complete; hardware bring-up is blocked on the aircraft.
 
 ---
 
@@ -18,9 +18,9 @@ hardware bring-up is blocked on the aircraft.
 | 4-in-1 ESC | Motor drive |
 | EMAX ECO II 2807 1300KV ×4 | Propulsion |
 | 7" props | Thrust |
-| FlySky RC receiver | **Manual override / abort — the safety link** |
+| FlySky FS-i6X + FS-iA6B RC | **Manual override / abort — the safety link.** iBus protocol on Kakute RX6 pad. FLTMODE_CH=5 for autonomous / hover / manual mode switching |
 | Holybro GPS + magnetometer | Position and heading |
-| Holybro Kakute H7 v1.5 | Flight controller; owns stabilization and the mission. **Currently INAV; being reflashed to ArduPilot — see §2.5** |
+| Holybro Kakute H7 v1.5 | Flight controller; owns stabilization and the mission. ArduPilot Copter 4.7.0 (reflashed from INAV — see §2.4) |
 | Raspberry Pi 4B | Companion computer; mission relay, camera, geotagging, file store |
 | Pi Camera Module 3 (IMX708, 12 MP) | Mapping payload |
 
@@ -51,12 +51,19 @@ Consequences:
 - Matches how Mission Planner and QGroundControl behave, so behaviour is
   predictable and debuggable against known-good tools.
 
-### 2.2 No live retasking in v1
+### 2.2 In-flight controls
 
-The app uploads a mission and monitors it. It does not issue in-flight commands
-that move the aircraft. **Abort is via the FlySky RC transmitter**, which remains
-the pilot's authority at all times. Pause/RTL/land buttons are deferred to v2,
-after the link and failsafe behaviour are proven in real flights.
+The app uploads a mission and monitors it. In-flight, the GCS provides:
+
+- **Pause** — switches to LOITER (hold position)
+- **Resume** — switches back to AUTO
+- **Return to launch** — switches to RTL
+- **Land immediately** — switches to LAND
+- **Arm motors** — with single confirmation dialog
+- **Disarm motors** — with double confirmation and force-disarm option (`param2=21196`)
+
+**The FlySky RC transmitter remains the pilot's authority at all times** and can
+override any GCS-initiated mode. The RC link is the abort path.
 
 ### 2.3 Nadir vs crosshatch — orthomosaic vs 3D
 
@@ -113,23 +120,32 @@ Default data root: `C:\DroneData\flights\`.
 ┌─────────────────────────── Laptop (Dell XPS 15 9520) ──────────────────────────┐
 │                                                                                │
 │   Browser UI  ──HTTP/WebSocket──▶  Local backend (Python, FastAPI)             │
-│   MapLibre GL (2D)                   • flight records (SQLite)                 │
+│   Leaflet (2D)                       • flight records                          │
 │   three.js (3D)                      • file store                              │
 │   no build step                      • ODM orchestration (Docker)              │
 │                                                                                │
+│   Mission Planner  ──UDP 14550──▶ (calibration, setup, parameter tuning)       │
+│                                                                                │
 └────────────────────────────────────┬───────────────────────────────────────────┘
-                                     │ WiFi (HTTP + WebSocket)
+                                     │ WiFi (HTTP + UDP)
 ┌────────────────────────────────────▼───────────────────────────────────────────┐
-│  Raspberry Pi 4B — companion service (Python, FastAPI, systemd, starts on boot)│
-│    • pymavlink ↔ Kakute H7 over serial                                         │
-│    • picamera2 capture                                                          │
-│    • EXIF geotag injection                                                      │
-│    • telemetry stream, photo store, offload endpoints                          │
+│  Raspberry Pi 4B (systemd, starts on boot)                                     │
+│                                                                                │
+│   mavlink-router ── /dev/serial0 ── Kakute H7                                  │
+│     ├─ TCP :5760 ──▶ companion service (Python, FastAPI)                       │
+│     │                  • picamera2 capture + EXIF geotag                        │
+│     │                  • SRTM terrain server                                    │
+│     │                  • telemetry stream, photo store, offload endpoints       │
+│     └─ UDP :14550 ──▶ Mission Planner / QGroundControl (any host on WiFi)      │
+│                                                                                │
 └────────────────────────────────────┬───────────────────────────────────────────┘
-                                     │ UART / MAVLink
+                                     │ UART / MAVLink (921600 baud)
                           ┌──────────▼──────────┐
-                          │  Kakute H7 (ArduPilot) │ ──▶ ESC ──▶ motors
-                          └─────────────────────┘
+                          │  Kakute H7 (ArduPilot  │ ──▶ ESC ──▶ motors
+                          │  Copter 4.7.0)         │
+                          └────────────────────────┘
+
+USB-C port is physically dead — mavlink-router is the only path to the FC.
 ```
 
 ### Stack rationale
@@ -147,32 +163,38 @@ Default data root: `C:\DroneData\flights\`.
 
 ## 4. Features
 
-### Phase A — Connect & pre-flight
+### Phase A — Connect & pre-flight ✅
 
 *This is where the old terminal workflow hurt most. One screen, one verdict.*
 
-- Auto-discover the Pi on the LAN (mDNS, fallback to saved IP); persistent link
-  status with round-trip latency
-- Pi health: service up, camera detected, free disk space, clock sync
+- Auto-discover the Pi on the LAN (mDNS via zeroconf, fallback to saved URL)
+- Auto-reconnect when the WiFi link drops, with visual stale-data indicator
+- Pi health: service up, camera detected, free disk space, SRTM tiles available
 - Vehicle health from MAVLink: GPS fix type, satellite count, HDOP, battery voltage
   and per-cell, EKF status, compass/accel calibration, home position set, armable
 - **Pre-flight checklist that gates the launch button.** Every item green or no
   arming. Failures state the reason in plain language ("GPS: 6 sats, need 10+")
-- Camera test shot — fire the shutter, pull the thumbnail back, confirm focus and
-  exposure before committing to a 15-minute flight
+- Live camera preview — streams ~1 fps JPEG from the Pi's lores camera stream so
+  you can see what the camera sees before launch
+- Toast notifications for connection state, battery warnings, and errors
 
-### Phase B — Mission planning
+### Phase B — Mission planning ✅
 
 - Satellite basemap; draw the survey polygon by clicking
 - Inputs: altitude, front overlap, side overlap, ground speed, grid heading,
-  pattern (nadir / crosshatch / oblique)
+  pattern (nadir / crosshatch), terrain following, expected wind speed
 - Live-computed as parameters change:
   - **Ground sample distance** in cm/px
   - photo count, total path distance, estimated flight time
   - battery margin verdict (green/amber/red against a configured reserve)
+  - wind-adjusted endurance and ground coverage
 - Generated grid drawn over the map before upload
 - Takeoff/land point, RTL altitude, geofence polygon, max altitude
-- Save, name, reload missions; re-fly a site from a list
+- Save, name, reload, and delete named survey sites
+- **Terrain following** — when enabled, waypoint altitudes use
+  `MAV_FRAME_GLOBAL_TERRAIN_ALT_INT` (frame 10) so the FC maintains altitude above
+  ground using SRTM data, not above the launch point. The companion Pi serves
+  SRTM `.hgt` tiles to the FC via `TERRAIN_REQUEST`/`TERRAIN_DATA`
 
 **GSD math** (Camera Module 3, IMX708 — 4608×2592, 1.4 µm pixel, 4.74 mm focal):
 
@@ -190,38 +212,40 @@ Line spacing: `footprint_width × (1 − side_overlap)`
 
 Defaults: 70% front / 70% side, matching the previous system.
 
-### Phase C — Upload & launch
+### Phase C — Upload & launch ✅
 
 - Write waypoints + `CAM_TRIGG_DIST` to the flight controller
 - **Read the mission back off the FC and diff it against what was sent** — never
   trust a silent success
-- Two-step arm confirmation
+- Arm from GCS with single confirmation, or arm from FlySky transmitter
+- Disarm from GCS with double confirmation and force-disarm option
 - Explicit state display: mission loaded → armed → in progress
 
-### Phase D — In-flight monitoring
+### Phase D — In-flight monitoring ✅
 
 - **Live 2D map, aircraft position refreshed at least every 5 s** (design target
   2 Hz; 5 s is the guaranteed floor on a degraded link)
 - Track flown drawn over track planned
-- HUD: altitude AGL, groundspeed, battery, distance to home, satellites, flight
-  mode, waypoint *n* of *m*, estimated time remaining
-- **Photo counter with thumbnails streaming back** — confirm the shutter is firing
-  during the flight, not on the SD card afterwards
-- Unmissable link-loss banner that also reassures: the aircraft is flying the
-  mission itself and will return home
-- Alerts: low battery, GPS degradation, geofence/altitude breach
-- Full telemetry stream recorded to a flight log for later review
+- HUD: altitude AGL, groundspeed, battery gauge, GPS, wind, photo count, HDOP,
+  flight mode
+- **Battery gauge** with visual bar and toast warnings at 30% and 15%
+- **Wind estimation** displayed live during flight
+- **In-flight controls:** pause (LOITER), resume (AUTO), RTL, land, arm, disarm
+- Live camera preview — ~1 fps JPEG stream from the Pi
+- Auto-reconnect when WiFi drops, with stale-data visual indicator
+- **GCS-side telemetry recording** — JSONL black-box log with flush-after-write for
+  crash safety. Browsable and downloadable from the GCS after the flight
+- Toast notifications for battery, connection, and error events
 
-### Phase E — Offload & validation
+### Phase E — Offload & validation ✅
 
 - One click: pull photos from Pi to laptop, with progress and resume-on-interrupt
 - Validate every image carries EXIF GPS; flag missing or blurry frames
-- **Coverage map — plot every photo footprint over the survey polygon and show the
-  gaps while you are still on site and can re-fly.** Highest-value feature in the
-  rebuild
+- **Coverage analysis map layer** — per-cell overlap heatmap over the survey polygon,
+  showing gaps while still on site. Includes marginal/adequate/good thresholds
 - Write a per-flight folder with imagery plus mission and telemetry metadata
 
-### Phase E2 — Vehicle health from flight logs
+### Phase E2 — Vehicle health from flight logs ✅
 
 Directly targets the reported position-hold drift (HARDWARE.md Finding 3). The app
 already pulls the flight log; analysing it costs one more step and closes a loop that
@@ -235,11 +259,9 @@ previously required guesswork.
   [MAGFit web tool](https://firmware.ardupilot.org/Tools/WebTools/MAGFit/)**, so
   calibration comes from real flight data rather than hand-rotating the airframe
 - Vibration levels and EKF innovation summaries, flagged against ArduPilot's thresholds
+- Diagnostics panel in the GCS UI shows results inline during flight
 
-Running the full MAGFit solve in-app is a possible later step; v1 surfaces the
-diagnosis and hands off to the official tool.
-
-### Phase F — Processing & output
+### Phase F — Processing & output ✅
 
 - One click kicks off `opendronemap/odm` in Docker against the flight folder
 - Live progress and log tail in the UI; job survives a UI reload
@@ -248,9 +270,11 @@ diagnosis and hands off to the official tool.
   - **Dense point cloud** and **textured mesh** in a browser 3D viewer (three.js)
   - **DEM/DSM**
 - Measurement tools on the orthomosaic: distance and area
-  - Flight replay with animated camera positions and photo preview
-  - Survey statistics cards, extent table, product downloads
-  - PDF report export
+- Flight replay with animated camera positions, photo-in-picture, and
+  altitude/speed sparkline graphs with a moving playhead
+- Coverage analysis heatmap layer
+- Survey statistics cards, extent table, product downloads
+- PDF report export
 
 ---
 
@@ -273,11 +297,12 @@ C:\DroneData\flights\2026-08-02_143012_north-field\
 
 ## 6. Explicitly out of scope for v1
 
-- In-flight retasking, fly-to-point, manual control from the app
-- Live video downlink
+- Fly-to-point, manual stick control from the app (use the FlySky transmitter)
+- Full-rate video downlink (camera preview is ~1 fps JPEG, not video)
 - Multi-aircraft
 - Cloud hosting / client-facing map sharing (architecture keeps this open for v2)
 - Automatic re-fly of detected coverage gaps (v1 shows gaps; you re-plan manually)
+- Battery-aware multi-pack mission splitting (small sites fit one pack)
 
 ---
 
@@ -285,13 +310,13 @@ C:\DroneData\flights\2026-08-02_143012_north-field\
 
 1. **Exact board variant** — resolves the ArduPilot flash target. Requires reading
    the physical board. Blocking for the hardware track only.
-2. **Pi network setup in the field** — does the Pi join a phone hotspot, a
-   dedicated field AP, or run its own AP that the laptop joins? Affects discovery
-   and expected range.
-3. **Typical survey size** — drives whether ODM runs comfortably (a few hundred
+2. **Typical survey size** — drives whether ODM runs comfortably (a few hundred
    images) or needs tiled/split processing (thousands).
-4. **Camera mount tilt** — is angling the Camera Module 3 for oblique capture
+3. **Camera mount tilt** — is angling the Camera Module 3 for oblique capture
    acceptable, or must it stay nadir?
 
-Resolved: the old Pi code is `capture_daemon.py` — a passive MSP geotagging trigger
-with no flight control. Its camera design is worth keeping; its FC interface is not.
+Resolved:
+- The old Pi code is `capture_daemon.py` — a passive MSP geotagging trigger
+  with no flight control. Its camera design is worth keeping; its FC interface is not.
+- **Pi network setup** — phone hotspot; mDNS discovery with manual URL fallback.
+  The GCS auto-reconnects when the link drops.

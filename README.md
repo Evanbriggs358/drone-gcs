@@ -8,8 +8,9 @@ Built to replace an SSH-and-shell-scripts workflow, and to fly missions that the
 flight controller owns end to end — so losing the radio link costs the live map, not
 the aircraft.
 
-**Hardware:** Holybro Kakute H7 (ArduPilot) · Raspberry Pi 4B companion computer ·
-Pi Camera Module 3 · Holybro M10 GPS · 6S / 7-inch platform
+**Hardware:** Holybro Kakute H7 (ArduPilot Copter 4.7.0) · Raspberry Pi 4B companion
+computer · Pi Camera Module 3 · Holybro M10 GPS · FlySky FS-i6X RC · 6S / 7-inch
+platform
 
 ## Status
 
@@ -19,21 +20,29 @@ offloaded, reconstructed, and viewed as an orthomosaic and 3D model.
 
 | Component | State |
 |---|---|
-| Survey planning — grids, GSD, spacing, endurance | ✅ Working |
+| Survey planning — grids, GSD, spacing, endurance, wind | ✅ Working |
 | Auto-heading optimisation for maximum coverage | ✅ Working |
 | Geofence — keep-inside boundary with turn overshoot | ✅ Working |
+| Terrain following — SRTM altitude above ground | ✅ Working |
 | Ground station UI — map, planning, pre-flight, live tracking | ✅ Working |
 | Mission build, upload, and readback verification | ✅ Working |
+| In-flight controls — pause, resume, RTL, land, arm, disarm | ✅ Working |
+| Live camera preview from the Pi | ✅ Working |
+| GCS-side telemetry recording (JSONL black box) | ✅ Working |
+| Battery gauge with low-battery warnings | ✅ Working |
+| Wind estimation in telemetry and planning | ✅ Working |
+| Auto-reconnect with mDNS companion discovery | ✅ Working |
+| Save and reload named survey sites | ✅ Working |
 | Flying a full mission (ArduPilot SITL) | ✅ Verified |
-| Companion service — capture, geotagging, systemd | ✅ Verified in SITL |
+| Companion service — capture, geotagging, terrain server, systemd | ✅ Verified in SITL |
 | Resumable photo offload | ✅ Verified |
-| Coverage-gap detection | ✅ Working |
+| Coverage analysis — per-cell overlap heatmap | ✅ Working |
 | Photogrammetry pipeline and 3D viewer | ✅ Verified on real imagery |
 | Results — measurement tools, flight replay, PDF export | ✅ Working |
-| Flight-log diagnostics | ✅ Working |
+| Flight-log diagnostics — vibration, compass, EKF | ✅ Working |
 | Real aircraft | ⬜ Awaiting hardware |
 
-297 tests passing.
+370 tests passing.
 
 **The one piece never executed** is the Raspberry Pi camera driver, which cannot run
 off a Pi. See [PLAN.md](PLAN.md) for what else moves from simulator to aircraft, and
@@ -52,6 +61,52 @@ Spacing:   median 13.8 m   (planner asked for 13.8 m)
 
 Offloaded, then deliberately corrupted and re-run: 3 re-fetched, 148 skipped,
 0.1 MB transferred instead of 7.5 MB, all 151 revalidating clean afterwards.
+
+## What it does
+
+### Plan
+
+Draw a survey polygon on a satellite map. The planner computes flight lines, photo
+spacing, GSD, endurance, and battery margin as you adjust altitude, overlap, speed,
+and pattern. Save and reload named sites. Wind speed adjusts endurance and ground
+coverage estimates.
+
+Terrain following uses SRTM elevation data so altitude is measured above the ground
+surface, not above the launch point — essential for hilly terrain where a fixed
+altitude would vary GSD and risk clipping terrain.
+
+### Fly
+
+Connect to the companion Pi (auto-discovered via mDNS or manual URL). Pre-flight
+checks gate the launch. Upload the mission with readback verification. Monitor the
+flight live on a 2D map with telemetry: altitude, speed, battery gauge, GPS, wind,
+photo count.
+
+Flight controls: pause (hold position), resume autonomous mission, return to launch,
+land immediately, arm motors, and emergency disarm (with force option and double
+confirmation). The FlySky RC transmitter remains the pilot's authority at all times.
+
+Live camera preview streams from the Pi at ~1 fps so you can see what the camera
+sees before and during a flight.
+
+If the WiFi link drops, the GCS reconnects automatically. The aircraft continues its
+mission independently — the flight controller owns the survey, not the ground
+station. GCS-side telemetry is recorded to a JSONL file as a black-box log.
+
+### Analyse
+
+Offload geotagged photos with resume-on-interrupt. Coverage analysis shows a
+per-cell overlap heatmap over the survey polygon — find gaps while still on site.
+
+Flight-log diagnostics parse ArduPilot `.BIN` logs for vibration, compass health,
+motor-current interference, GPS quality, attitude bias, and MAGFit readiness.
+
+### Reconstruct
+
+One click runs OpenDroneMap against the flight folder. Results in the browser:
+orthomosaic on the map with measurement tools, textured 3D model, elevation and
+overlap layers, camera positions, flight replay with photo-in-picture, and a PDF
+report export.
 
 ## Design decisions worth knowing
 
@@ -155,17 +210,17 @@ After a flight:
 ## Layout
 
 ```
-gcs/planning/     survey geometry, camera model, endurance
-gcs/link/         MAVLink — vehicle state, pre-flight gating, missions
-gcs/companion/    Raspberry Pi service — capture, geotagging, HTTP API
-gcs/processing/   OpenDroneMap orchestration
-gcs/diagnostics/  flight-log analysis
-gcs/server/       ground station web app
-gcs/coverage.py   coverage-gap detection
-gcs/offload.py    resumable photo transfer
-deploy/           systemd unit for the Pi
-tools/            command-line utilities and simulator drivers
-tests/            test suite
+gcs/planning/       survey geometry, camera model, endurance, wind
+gcs/link/            MAVLink — vehicle state, pre-flight gating, missions
+gcs/companion/       Raspberry Pi service — capture, geotagging, terrain server, HTTP API
+gcs/processing/      OpenDroneMap orchestration
+gcs/diagnostics/     flight-log analysis
+gcs/server/          ground station web app
+gcs/coverage.py      coverage-gap detection
+gcs/offload.py       resumable photo transfer + companion client
+deploy/              systemd unit for the Pi
+tools/               command-line utilities and simulator drivers
+tests/               370 tests
 ```
 
 Flight imagery and photogrammetry outputs live outside the repository — they run to

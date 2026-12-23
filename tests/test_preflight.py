@@ -28,6 +28,9 @@ def healthy_state() -> VehicleState:
         hdop=0.9,
         battery_v=25.0,
         battery_remaining_pct=95,
+        sensors_present=0x1F,
+        sensors_enabled=0x1F,
+        sensors_healthy=0x1F,
     )
 
 

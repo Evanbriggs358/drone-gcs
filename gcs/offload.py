@@ -94,7 +94,14 @@ class CompanionClient:
     def discover(
         cls, candidates: tuple[str, ...] = DEFAULT_CANDIDATES, timeout: float = 2.0
     ) -> CompanionClient | None:
-        """Return a client for the first candidate that answers /health."""
+        """Find the companion on the network.
+
+        Tries mDNS service browsing first (looks for ``_dronegcs._tcp.local.``),
+        then falls back to probing well-known hostnames.
+        """
+        found = cls._discover_mdns(timeout=timeout)
+        if found is not None:
+            return found
         for url in candidates:
             client = cls(url, timeout=timeout)
             try:
@@ -104,7 +111,55 @@ class CompanionClient:
                 continue
         return None
 
+    @classmethod
+    def _discover_mdns(cls, timeout: float = 2.0) -> CompanionClient | None:
+        try:
+            from zeroconf import ServiceBrowser, Zeroconf
+        except ImportError:
+            return None
+
+        result: list[CompanionClient] = []
+        zc = Zeroconf()
+
+        class Listener:
+            def add_service(self, zc_instance, type_, name):
+                info = zc_instance.get_service_info(type_, name)
+                if info is None:
+                    return
+                addresses = info.parsed_addresses()
+                if not addresses:
+                    return
+                port = info.port
+                url = f"http://{addresses[0]}:{port}"
+                try:
+                    client = cls(url, timeout=timeout)
+                    client.health()
+                    result.append(client)
+                except CompanionError:
+                    pass
+
+            def remove_service(self, *_args):
+                pass
+
+            def update_service(self, *_args):
+                pass
+
+        ServiceBrowser(zc, "_dronegcs._tcp.local.", Listener())
+        import time as _time
+        _time.sleep(min(timeout, 3.0))
+        zc.close()
+        return result[0] if result else None
+
     # -- api ---------------------------------------------------------------
+
+    def preview(self) -> bytes:
+        """Fetch a single camera preview frame as JPEG bytes."""
+        request = urllib.request.Request(f"{self.base_url}/preview")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                return response.read()
+        except (urllib.error.URLError, socket.timeout, OSError) as error:
+            raise CompanionError(f"/preview: {error}") from error
 
     def health(self) -> dict:
         return self._get_json("/health")
@@ -147,6 +202,8 @@ class CompanionClient:
         trigger_distance_m: float,
         home: list[float] | None = None,
         boundary: list[list[float]] | None = None,
+        ground_speed_ms: float = 8.0,
+        terrain: bool = False,
     ) -> dict:
         """Ask the companion to write a mission to the flight controller."""
         payload = json.dumps({
@@ -155,9 +212,42 @@ class CompanionClient:
             "trigger_distance_m": trigger_distance_m,
             "home": home,
             "boundary": boundary,
+            "ground_speed_ms": ground_speed_ms,
+            "terrain": terrain,
         }).encode()
         request = urllib.request.Request(
             f"{self.base_url}/mission/upload",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return self._read_json(request)
+
+    def set_mode(self, mode: str) -> dict:
+        """Switch the flight controller to a different flight mode."""
+        payload = json.dumps({"mode": mode}).encode()
+        request = urllib.request.Request(
+            f"{self.base_url}/mode",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return self._read_json(request)
+
+    def arm(self, force: bool = False) -> dict:
+        payload = json.dumps({"arm": True, "force": force}).encode()
+        request = urllib.request.Request(
+            f"{self.base_url}/arm",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return self._read_json(request)
+
+    def disarm(self, force: bool = False) -> dict:
+        payload = json.dumps({"arm": False, "force": force}).encode()
+        request = urllib.request.Request(
+            f"{self.base_url}/arm",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",

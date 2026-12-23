@@ -151,14 +151,23 @@ at real all-up weight and update it. Wind reduces it further.
 The planner should still gain **battery-aware mission splitting with resume points**,
 but it is not urgent at these site sizes. Not yet built.
 
-### 5. FS-i6X has 6 channels by default — **check before setup**
+### 5. FS-i6X RC configuration — **planned**
 
-ArduPilot wants 4 stick channels plus a 6-position flight mode channel, and ideally a
-dedicated emergency/RTL switch. Six channels is workable — two switches can be mixed to
-synthesise six mode positions — but leaves no margin.
+ArduPilot wants 4 stick channels plus a flight mode channel. The i6X is commonly
+unlocked to 10 channels via a firmware modification — worth doing before setup.
 
-The i6X is commonly unlocked to 10 channels via a firmware modification. Worth doing
-before setup rather than after. Use **iBUS** from the iA6B into a Kakute UART.
+**Planned wiring and configuration:**
+
+- **Protocol:** iBus from the FS-iA6B into the Kakute H7's **RX6** pad
+- **ArduPilot serial config:** `SERIAL6_PROTOCOL=23` (RCIN), `SERIAL6_BAUD=115`
+- **Mode switch:** `FLTMODE_CH=5` (SwA or SwC, three-position)
+  - Position 1: **AUTO** — autonomous mission
+  - Position 2: **LOITER** — GPS hold / hover
+  - Position 3: **STABILIZE** — manual control
+- **Emergency switch:** `RC7_OPTION=31` (motor emergency stop) on SwD
+
+This gives three flight modes matching the iNav workflow (autonomous / hover / manual)
+plus a hardware emergency stop independent of the GCS.
 
 ### 6. UBEC is 6S-safe despite its listing title — **resolved, verify on unit**
 
@@ -185,8 +194,25 @@ Version differences across the family:
 | Kakute H7 **V2.x** | Onboard 128 MB flash |
 | Kakute H7 **Mini** | Onboard 128 Mbit flash |
 
-Still worth a glance at the silkscreen before flashing — if it reads V2, the target is
-`KakuteH7v2`.
+**Confirmed:** full-size H7 v1.5 from silkscreen. Target `KakuteH7`. ArduPilot Copter
+4.7.0 flashed via STM32CubeProgrammer in DFU mode (USB-C port is physically dead —
+connector detached from board).
+
+### 8. USB port is dead — all FC access via Pi bridge
+
+The Kakute's USB-C connector is physically detached. The USB peripheral on the STM32
+chip is fine, but there is no connector. DFU flash was the one-time use case; all
+subsequent FC access (Mission Planner setup, calibration, parameter changes, companion
+service) goes through the Pi's serial bridge:
+
+```
+Kakute H7 UART ──serial──▶ Pi /dev/serial0 ──mavlink-router──▶ TCP :5760 + UDP :14550
+                                                                  │           │
+                                                    companion service    Mission Planner
+                                                    (drone-gcs)         (any host on WiFi)
+```
+
+Configuration: `deploy/mavlink-router.conf` and `deploy/mavlink-router.service`.
 
 ---
 

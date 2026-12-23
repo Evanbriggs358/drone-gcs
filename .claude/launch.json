@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "gcs",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "gcs.server"],
+      "port": 8000
+    },
+    {
+      "name": "static",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "8080", "-d", "gcs/server/static"],
+      "port": 8080
+    }
+  ]
+}

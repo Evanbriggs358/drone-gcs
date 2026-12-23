@@ -16,7 +16,8 @@
 
 [Unit]
 Description=drone-gcs companion service (capture and geotagging)
-After=network.target
+After=network.target mavlink-router.service
+Requires=mavlink-router.service
 Wants=network.target
 
 [Service]
@@ -24,7 +25,8 @@ Type=simple
 User=pi
 WorkingDirectory=/home/pi/drone-gcs
 
-Environment=DRONE_FC_ENDPOINT=/dev/serial0
+# Connect to mavlink-router's TCP server, not the raw UART (mavlink-router owns it).
+Environment=DRONE_FC_ENDPOINT=tcp:127.0.0.1:5760
 Environment=DRONE_FC_BAUD=921600
 Environment=DRONE_PHOTO_ROOT=/home/pi/flights
 # picamera2 is installed system-wide by Raspberry Pi OS, so the service runs

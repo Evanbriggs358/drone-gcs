@@ -20,6 +20,10 @@ class Camera(Protocol):
     def capture(self, path: str | Path) -> None:
         """Capture a full-resolution frame and write it to ``path``."""
 
+    def capture_preview_bytes(self) -> bytes:
+        """Return a low-resolution JPEG preview as bytes."""
+        ...
+
     def close(self) -> None:
         """Release the device."""
 
@@ -67,6 +71,20 @@ class FakeCamera:
 
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         image.save(path, "JPEG", quality=90)
+
+    def capture_preview_bytes(self) -> bytes:
+        import io
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGB", (320, 240), (60, 70, 85))
+        draw = ImageDraw.Draw(image)
+        for i in range(0, 320, 17):
+            shade = (i * 7) % 200 + 30
+            draw.line([(i, 0), (i + 20, 240)], fill=(shade, shade // 2, 90))
+        draw.text((10, 10), f"preview {self.captures}", fill=(255, 255, 255))
+        buf = io.BytesIO()
+        image.save(buf, "JPEG", quality=70)
+        return buf.getvalue()
 
     def close(self) -> None:
         self.closed = True
@@ -128,6 +146,12 @@ class PiCameraModule3:
         """Grab the small stream, for the downlink rather than the archive."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._camera.capture_file(str(path), name="lores")
+
+    def capture_preview_bytes(self) -> bytes:
+        import io
+        stream = io.BytesIO()
+        self._camera.capture_file(stream, name="lores", format="jpeg")
+        return stream.getvalue()
 
     def close(self) -> None:
         self._camera.stop()

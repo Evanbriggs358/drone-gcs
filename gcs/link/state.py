@@ -93,6 +93,7 @@ class VehicleState:
     amsl_alt_m: float | None = None
     heading_deg: float | None = None
     ground_speed_ms: float | None = None
+    airspeed_ms: float | None = None
     climb_rate_ms: float | None = None
 
     # -- attitude ------------------------------------------------------------
@@ -115,8 +116,26 @@ class VehicleState:
     mission_current_seq: int | None = None
     mission_total: int | None = None
 
+    # -- health flags from SYS_STATUS -----------------------------------------
+    #: Bitmask of sensors present, enabled, and healthy. Used to check pre-arm.
+    sensors_present: int = 0
+    sensors_enabled: int = 0
+    sensors_healthy: int = 0
+
     #: Most recent STATUSTEXT lines from the autopilot, newest last.
     messages: list[str] = field(default_factory=list)
+
+    @property
+    def sensors_all_healthy(self) -> bool:
+        """True when every enabled sensor reports healthy."""
+        if self.sensors_enabled == 0:
+            return False
+        return (self.sensors_enabled & self.sensors_healthy) == self.sensors_enabled
+
+    @property
+    def unhealthy_sensor_bits(self) -> int:
+        """Bitmask of sensors that are enabled but not healthy."""
+        return self.sensors_enabled & ~self.sensors_healthy
 
     @property
     def cells(self) -> int | None:
@@ -134,6 +153,13 @@ class VehicleState:
     def battery_v_per_cell(self) -> float | None:
         cells = self.cells
         return None if cells is None else self.battery_v / cells
+
+    @property
+    def wind_speed_ms(self) -> float | None:
+        """Rough wind estimate from airspeed vs ground speed difference."""
+        if self.airspeed_ms is None or self.ground_speed_ms is None:
+            return None
+        return abs(self.airspeed_ms - self.ground_speed_ms)
 
     def link_age_s(self, now: float | None = None) -> float | None:
         """Seconds since the last heartbeat, or None if none has arrived."""
@@ -183,6 +209,7 @@ def apply_message(state: VehicleState, msg) -> VehicleState:
 
     elif kind == "VFR_HUD":
         state.ground_speed_ms = msg.groundspeed
+        state.airspeed_ms = msg.airspeed
         state.climb_rate_ms = msg.climb
 
     elif kind == "SYS_STATUS":
@@ -194,6 +221,9 @@ def apply_message(state: VehicleState, msg) -> VehicleState:
         state.battery_remaining_pct = (
             None if msg.battery_remaining == -1 else msg.battery_remaining
         )
+        state.sensors_present = msg.onboard_control_sensors_present
+        state.sensors_enabled = msg.onboard_control_sensors_enabled
+        state.sensors_healthy = msg.onboard_control_sensors_health
 
     elif kind == "MISSION_CURRENT":
         state.mission_current_seq = msg.seq

@@ -152,7 +152,7 @@ flight, well beyond one 6S pack. Battery-aware mission splitting would address t
 but has been **cut from scope** — survey areas are small enough to fit one pack.
 `tools/battery_budget.py` remains, so the limit is visible rather than surprising.
 
-### Sprint 2 — MAVLink layer 🔶 **in progress**
+### Sprint 2 — MAVLink layer ✅ **DONE**
 - ✅ `gcs/link/state.py` — folds HEARTBEAT, GLOBAL_POSITION_INT, GPS_RAW_INT,
   ATTITUDE, VFR_HUD, SYS_STATUS, MISSION_CURRENT and STATUSTEXT into one
   `VehicleState` snapshot; ArduCopter mode table; sentinel handling; cell-count
@@ -160,11 +160,11 @@ but has been **cut from scope** — survey areas are small enough to fit one pac
 - ✅ `gcs/link/preflight.py` — the launch gate. Blocking vs warning severities,
   plain-English failure text naming measured values, configurable thresholds
 - ✅ `gcs/link/mission.py` — AUTO mission construction from a `SurveyPlan`,
-  MAVLink upload, readback, and diff verification
+  MAVLink upload, readback, and diff verification; terrain frame support
 - ✅ `tools/sitl_probe.py`, `tools/sitl_upload.py` — verified live against SITL
 - ✅ Arm/disarm, mode changes, verified parameter writes
 - ✅ `tools/sitl_fly.py` — flies a complete survey mission in SITL
-- ⬜ Connection manager: threaded message pump, reconnect, heartbeat timeout
+- ✅ Connection manager: threaded message pump, reconnect, heartbeat timeout
 - **Exit criteria met:** a generated grid uploaded to SITL and flown end to end —
   takeoff, 16 survey waypoints, camera trigger on and off, RTL, landing, disarm.
   Peak altitude 60.0 m, peak speed 8.0 m/s, matching the plan.
@@ -213,19 +213,23 @@ the installed dialect.
 - Geofence — keeps the flight inside the drawn boundary, turn overshoot included
 - **Exit criteria met:** plan, upload, and watch a full SITL mission from the browser
 
-### Sprint 4 — Companion service
-- FastAPI service, systemd unit, starts on boot
-- MAVLink to FC, camera capture, EXIF geotag with attitude
-- Computed trigger distance from mission parameters
-- Photo store and offload endpoints
-- Developed against SITL + fake camera; swapped to real hardware later
-- **Exit criteria:** service runs a full simulated mission producing geotagged synthetic images
+### Sprint 4 — Companion service ✅ **DONE**
+- ✅ FastAPI service, systemd unit, starts on boot
+- ✅ MAVLink to FC, camera capture, EXIF geotag with attitude
+- ✅ Computed trigger distance from mission parameters
+- ✅ Photo store and offload endpoints
+- ✅ Live camera preview endpoint (lores stream, ~1 fps JPEG)
+- ✅ SRTM terrain data server — caches `.hgt` tiles, responds to `TERRAIN_REQUEST`
+- ✅ Arm/disarm endpoint via `MAV_CMD_COMPONENT_ARM_DISARM`
+- ✅ Developed against SITL + fake camera; swapped to real hardware later
+- **Exit criteria met:** service runs a full simulated mission producing geotagged
+  synthetic images
 
-### Sprint 5 — Offload & validation
-- Pull photos to laptop with resume-on-interrupt
-- EXIF validation, blur detection
-- **Coverage map** — photo footprints over the polygon, gaps highlighted
-- **Exit criteria:** deliberately drop photos from a test set and see the gap appear
+### Sprint 5 — Offload & validation ✅ **DONE**
+- ✅ Pull photos to laptop with resume-on-interrupt
+- ✅ EXIF validation, blur detection
+- ✅ **Coverage analysis** — per-cell overlap heatmap over the polygon
+- **Exit criteria met:** deliberately drop photos from a test set and see the gap appear
 
 ### Sprint 6 — Photogrammetry & 3D ✅ **DONE**
 - ODM pipeline against a flight folder
@@ -246,59 +250,70 @@ the installed dialect.
 
 ---
 
-## Hardware track — when the drone is back
+## Hardware track
 
-**Order matters. Do not skip step 1 or step 7.**
+**Order matters. Do not skip the motor test (step 7).**
 
-### 1. Identify the board — before anything else
-Read the silkscreen. `KakuteH7` (V1), `KakuteH7Mini` (v1.1/v1.5), and V2 are
-**different ArduPilot targets**. Flashing the wrong one wastes a weekend.
+### 1. Identify the board ✅
+Full-size Kakute H7 v1.5, confirmed from silkscreen. ArduPilot target: `KakuteH7`.
 
-### 2. Back up the existing INAV configuration
-In INAV Configurator, CLI tab → `dump all` → save to a file. This is your revert path.
-The switch to ArduPilot is fully reversible; this file is what makes it so.
+### 2. Back up INAV config — skipped
+Full chip erase during flash. INAV is gone, no `dump all` saved. Not going back to
+INAV. Wiring notes (motor order, ESC protocol, UART assignments) are in HARDWARE.md.
 
-Record from the existing config before wiping:
-- Motor order and spin directions
-- ESC protocol (DShot variant)
-- Receiver protocol (FlySky → likely iBUS) and which UART it's on
-- Which UART the GPS is on, and which one goes to the Pi
+### 3. Flash ArduPilot ✅
+ArduPilot Copter 4.7.0 flashed via **STM32CubeProgrammer in DFU mode** with
+`with_bl.hex` for `KakuteH7`. The USB-C port is physically dead (connector detached
+from the board), so Mission Planner's USB flasher was not an option. DFU over the
+STM32's boot pins was the correct path. Verified successfully.
 
-### 3. Flash ArduPilot
-DFU: hold the bootloader button while connecting USB, load the `with_bl.hex` for the
-correct target. Later updates use `.apj` through Mission Planner.
+### 3.5. Pi MAVLink bridge ⬜ **← current step**
+The dead USB port means Mission Planner cannot connect directly. All FC access goes
+through the Pi. Set up `mavlink-router` on the Pi:
 
-### 4. Frame and initial setup
-Mission Planner setup wizard. Frame class Quad. **Frame type needs confirming for the
-deadcat geometry** — ArduPilot has no dedicated deadcat type; X is the usual choice, and
-the asymmetry is handled by the controller. Verify against current ArduPilot docs at the
-time of setup rather than assuming.
+- Reads the FC over `/dev/ttyS0` (Pi GPIO UART)
+- Forwards MAVLink over the hotspot WiFi so Mission Planner and drone-gcs can connect
+- See `deploy/mavlink-router.conf` for the configuration
+- This must be working before any Mission Planner setup step
 
-### 5. Sensor calibration — this is your "GPS recalibration"
+### 4. Frame and initial setup ⬜
+Mission Planner setup wizard (connected over WiFi via step 3.5). Frame class **Quad**,
+frame type **X**. The deadcat arm asymmetry is handled by the controller — X is correct.
+
+### 5. Sensor calibration ⬜
 - Accelerometer calibration (6-position)
 - **Compass calibration** — the magnetometer in the Holybro GPS module. This is what
   actually needs redoing; GPS itself doesn't calibrate
 - Confirm satellite count and HDOP outdoors before trusting anything
 
-### 6. Radio, ESC, battery
-- Radio calibration, flight mode switch assignment
-- **Reserve an RC switch as the abort/mode override** — this is the safety link
+### 6. Radio, ESC, battery ⬜
+- Radio calibration (iBus from FS-iA6B → Kakute RX6)
+- `FLTMODE_CH=5` — three-position switch: AUTO / LOITER / STABILIZE
+- `RC7_OPTION=31` — SwD as motor emergency stop
 - ESC protocol and calibration
 - Battery monitor calibration against a measured 6S voltage
 
-### 7. Motor test — PROPS OFF
+### 7. Motor test — PROPS OFF ⬜
 Verify every motor's position and spin direction through Mission Planner's motor test.
 **ArduPilot's motor numbering differs from INAV's.** A wrong motor order means the
 aircraft flips on takeoff. Props off, verify, then props on.
 
-### 8. Failsafes
+### 8. Failsafes ⬜
 RC failsafe, battery failsafe, GCS failsafe, geofence, RTL altitude. Configure before
 the first flight, not after.
 
-### 9. Serial link to the Pi
-Set the Pi's UART to MAVLink2 protocol at a sensible baud, confirm heartbeat from the Pi.
+### 9. Pi companion service checkout ⬜
+The serial link is already wired (step 3.5 proved it). Now validate the companion
+service and camera:
 
-### 10. Progressive flight testing
+1. Run `python -m gcs.companion` by hand, confirm `/health`
+2. Fix whatever `PiCameraModule3` gets wrong. Capture one frame to disk.
+3. Time a full-resolution capture; update `min_capture_interval_s`
+4. Bench-test triggering: set `CAM1_TRIGG_DIST`, walk the aircraft around, confirm
+   photos appear with sensible geotags
+5. Install the systemd unit
+
+### 10. Progressive flight testing ⬜
 Stabilize hover → AltHold → Loiter → Autotune → a small 4-waypoint AUTO mission in an
 open area → full mapping missions. Do not jump to a mapping mission on day one.
 
@@ -379,21 +394,36 @@ diagnoses and prevents flying into a known-bad state.
 
 ## What is left
 
-Everything needed for a real mapping flight exists and is proven in simulation.
-Remaining work is either hardware-dependent or polish:
+The ground station software is complete. Everything needed for a real mapping flight
+exists and is proven in simulation. 370 tests pass. Remaining work is
+hardware-dependent:
 
-- **Hardware bring-up** — the sequence below. Blocked on the aircraft.
+- **Hardware bring-up** — the sequence above. Blocked on the aircraft.
 - **`PiCameraModule3` has never run.** Written against picamera2's documentation
   and impossible to execute off a Pi.
 - **Measured capture duration** — needed to replace the guessed
   `min_capture_interval_s` and make the speed limits real.
-- Starting a reconstruction from the browser rather than a command.
-- Saving and reloading named survey sites.
+- **FlySky RC configuration** — iBus on Kakute RX6, FLTMODE_CH=5 for three-position
+  mode switch (autonomous / hover / manual).
+- **SRTM tiles** — download `.hgt` files for the flight area to `/home/pi/srtm`
+  before using terrain following.
 - GPU-accelerated ODM, worth setting up once real surveys make the hours matter.
-- Wiring the ODM reconstruction to a browser button with progress tracking.
+
+## Resolved since initial plan
+
+- ✅ Saving and reloading named survey sites
+- ✅ Reconstruction triggered from the browser
+- ✅ Field networking: phone hotspot with mDNS discovery and auto-reconnect
+- ✅ In-flight controls (pause, resume, RTL, land, arm, disarm)
+- ✅ GCS-side telemetry recording
+- ✅ Live camera preview
+- ✅ Terrain following with SRTM data
+- ✅ Battery gauge with low-battery warnings
+- ✅ Wind estimation in telemetry and planning
+- ✅ Coverage analysis map layer
+- ✅ Flight-log diagnostics in the browser UI
 
 ## Still open
 
-- Field networking: Pi joins a hotspot, a field AP, or hosts its own AP?
 - Typical survey size — acres and photo count per flight
 - Camera mount: can it be angled 15–30° for oblique capture, or must it stay nadir?

@@ -27,12 +27,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from ..link.state import VehicleState, apply_message
 from .camera import Camera, open_camera
 from .capture import CameraFeedbackTrigger, CaptureService, CaptureSession, DistanceTrigger
+from .terrain import SrtmTileCache, handle_terrain_request
 
 #: Where captured flights are stored on the Pi.
 PHOTO_ROOT = Path(os.environ.get("DRONE_PHOTO_ROOT", "/home/pi/flights"))
@@ -72,6 +73,7 @@ class CaptureWorker:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._link = None
+        self.terrain = SrtmTileCache()
 
         # Only one thread may read the MAVLink connection at a time. The capture
         # pump reads continuously; request-driven protocols like mission upload
@@ -154,14 +156,17 @@ class CaptureWorker:
         while not self._stop.is_set():
             with self._io_lock:
                 msg = self._link.recv_match(blocking=True, timeout=0.5)
-            if msg is None:
-                continue
-            if msg.get_srcSystem() != self._link.target_system:
-                continue
+                if msg is None:
+                    continue
+                if msg.get_srcSystem() != self._link.target_system:
+                    continue
 
-            self.link_status.messages_received += 1
-            self.link_status.last_message_s = time.monotonic()
-            apply_message(self.vehicle, msg)
+                self.link_status.messages_received += 1
+                self.link_status.last_message_s = time.monotonic()
+                apply_message(self.vehicle, msg)
+
+                if msg.get_type() == "TERRAIN_REQUEST":
+                    handle_terrain_request(msg, self.terrain, self._link)
 
             service = self.service
             if service is not None:
@@ -174,14 +179,54 @@ app = FastAPI(title="drone-gcs companion", docs_url=None, redoc_url=None)
 worker = CaptureWorker(open_camera(fake=USE_FAKE_CAMERA))
 
 
+_mdns_info = None
+
+
+def _register_mdns(port: int = 8001) -> None:
+    """Advertise the companion service so the GCS can find us automatically."""
+    global _mdns_info
+    try:
+        from zeroconf import ServiceInfo, Zeroconf
+        import socket
+
+        hostname = socket.gethostname()
+        local_ip = socket.gethostbyname(hostname)
+        _mdns_info = (
+            Zeroconf(),
+            ServiceInfo(
+                "_dronegcs._tcp.local.",
+                f"drone-gcs-companion._dronegcs._tcp.local.",
+                addresses=[socket.inet_aton(local_ip)],
+                port=port,
+                properties={"path": "/health"},
+            ),
+        )
+        _mdns_info[0].register_service(_mdns_info[1])
+    except Exception:
+        pass
+
+
+def _unregister_mdns() -> None:
+    global _mdns_info
+    if _mdns_info is not None:
+        try:
+            _mdns_info[0].unregister_service(_mdns_info[1])
+            _mdns_info[0].close()
+        except Exception:
+            pass
+        _mdns_info = None
+
+
 @app.on_event("startup")
 def _startup() -> None:
     PHOTO_ROOT.mkdir(parents=True, exist_ok=True)
+    _register_mdns()
     worker.start()
 
 
 @app.on_event("shutdown")
 def _shutdown() -> None:
+    _unregister_mdns()
     worker.stop()
 
 
@@ -210,6 +255,10 @@ class MissionRequest(BaseModel):
     #: exactly — not a hull of the waypoints — because a drawn boundary usually
     #: traces real obstacles.
     boundary: list[tuple[float, float]] | None = None
+    #: Planned ground speed, used to cap WPNAV_SPEED on the FC.
+    ground_speed_ms: float = 8.0
+    #: Altitude is above terrain (SRTM), not above the launch point.
+    terrain: bool = False
     #: Write an inclusion fence and enable it, so the autopilot enforces the
     #: boundary itself with no link required.
     fence: bool = True
@@ -254,7 +303,19 @@ def health() -> dict:
         "total_disk_gb": round(usage.total / 1024**3, 1),
         "link": asdict(worker.link_status),
         "capturing": worker.session is not None,
+        "srtm_tiles": worker.terrain.available_tiles,
     }
+
+
+@app.get("/preview")
+def camera_preview() -> Response:
+    """A single low-res JPEG frame from the camera."""
+    try:
+        jpeg = worker.camera.capture_preview_bytes()
+        return Response(content=jpeg, media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
+    except Exception as error:
+        raise HTTPException(500, f"preview capture failed: {error}")
 
 
 @app.get("/status")
@@ -271,13 +332,17 @@ def status() -> dict:
             "lon": vehicle.lon,
             "relative_alt_m": vehicle.relative_alt_m,
             "ground_speed_ms": vehicle.ground_speed_ms,
+            "airspeed_ms": vehicle.airspeed_ms,
+            "wind_speed_ms": vehicle.wind_speed_ms,
             "heading_deg": vehicle.heading_deg,
             "gps_fix": vehicle.gps_fix.name,
             "satellites": vehicle.satellites,
             "hdop": vehicle.hdop,
             "battery_v": vehicle.battery_v,
+            "battery_current_a": vehicle.battery_current_a,
             "battery_remaining_pct": vehicle.battery_remaining_pct,
             "mission_seq": vehicle.mission_current_seq,
+            "messages": vehicle.messages[-20:],
         },
         "session": None
         if session is None
@@ -382,6 +447,7 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
         plan,
         trigger_distance_m=request.trigger_distance_m,
         home=tuple(request.home) if request.home else None,
+        terrain=request.terrain,
     )
 
     try:
@@ -404,6 +470,8 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
 
     if request.fence:
         result["fence"] = _upload_fence(request)
+
+    result["failsafes"] = _set_failsafes(request.altitude_m, request.ground_speed_ms, request.terrain)
 
     return result
 
@@ -496,6 +564,122 @@ def _set_param(link, name: str, value: float, timeout: float = 4.0) -> bool:
         if msg is not None and msg.param_id.strip("\x00") == name:
             return abs(msg.param_value - value) < max(0.01, abs(value) * 0.001)
     return False
+
+
+def _set_failsafes(altitude_m: float, ground_speed_ms: float = 8.0, terrain: bool = False) -> dict:
+    """Configure ArduPilot failsafe parameters for a mapping mission.
+
+    These are onboard — the autopilot enforces them with no link required.
+    """
+    try:
+        with worker.exclusive_link() as link:
+            applied = {
+                "FS_THR_ENABLE": _set_param(link, "FS_THR_ENABLE", 1),
+                "FS_GCS_ENABLE": _set_param(link, "FS_GCS_ENABLE", 1),
+                "FS_EKF_ACTION": _set_param(link, "FS_EKF_ACTION", 1),
+                "BATT_FS_LOW_ACT": _set_param(link, "BATT_FS_LOW_ACT", 2),
+                "BATT_FS_CRT_ACT": _set_param(link, "BATT_FS_CRT_ACT", 1),
+                "BATT_LOW_VOLT": _set_param(link, "BATT_LOW_VOLT",
+                    3.5 * (worker.vehicle.cells or 4)),
+                "BATT_CRT_VOLT": _set_param(link, "BATT_CRT_VOLT",
+                    3.3 * (worker.vehicle.cells or 4)),
+                "RTL_ALT": _set_param(link, "RTL_ALT",
+                    max(1500, int(altitude_m * 100))),
+                "WPNAV_SPEED": _set_param(link, "WPNAV_SPEED",
+                    int(ground_speed_ms * 100)),
+                "WPNAV_ACCEL": _set_param(link, "WPNAV_ACCEL",
+                    min(250, int(ground_speed_ms * 50))),
+                "ARMING_CHECK": _set_param(link, "ARMING_CHECK", 1),
+            }
+            if terrain:
+                applied["TERRAIN_ENABLE"] = _set_param(link, "TERRAIN_ENABLE", 1)
+    except (RuntimeError, TimeoutError):
+        return {"set": False, "error": "could not reach the flight controller"}
+
+    unconfirmed = [name for name, ok in applied.items() if not ok]
+    return {"set": True, "unconfirmed": unconfirmed}
+
+
+_ALLOWED_MODES = {"AUTO": 3, "LOITER": 5, "RTL": 6, "LAND": 9, "BRAKE": 17}
+
+
+class ModeRequest(BaseModel):
+    mode: str
+
+
+class ArmRequest(BaseModel):
+    arm: bool
+    force: bool = False
+
+
+@app.post("/mode")
+def set_mode(request: ModeRequest) -> dict:
+    """Switch the flight controller to a different flight mode.
+
+    Only a short allowlist: AUTO to resume the mission, LOITER to pause,
+    RTL to come home, LAND to put it down now, BRAKE to stop in place.
+    """
+    name = request.mode.upper()
+    if name not in _ALLOWED_MODES:
+        raise HTTPException(400, f"mode must be one of {sorted(_ALLOWED_MODES)}")
+
+    mode_id = _ALLOWED_MODES[name]
+
+    try:
+        with worker.exclusive_link() as link:
+            from pymavlink import mavutil
+
+            link.mav.set_mode_send(
+                link.target_system,
+                mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                mode_id,
+            )
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                msg = link.recv_match(type="HEARTBEAT", blocking=True, timeout=1.0)
+                if msg and msg.custom_mode == mode_id:
+                    return {"mode": name, "confirmed": True}
+
+            return {"mode": name, "confirmed": False}
+    except (RuntimeError, TimeoutError) as error:
+        raise HTTPException(502, f"mode change failed: {error}")
+
+
+@app.post("/arm")
+def arm_disarm(request: ArmRequest) -> dict:
+    """Arm or disarm the motors via MAV_CMD_COMPONENT_ARM_DISARM."""
+    try:
+        with worker.exclusive_link() as link:
+            from pymavlink import mavutil
+
+            param2 = 21196.0 if (request.force and not request.arm) else 0.0
+
+            link.mav.command_long_send(
+                link.target_system,
+                link.target_component,
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+                0,
+                1.0 if request.arm else 0.0,
+                param2,
+                0, 0, 0, 0, 0,
+            )
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                msg = link.recv_match(type="COMMAND_ACK", blocking=True, timeout=1.0)
+                if msg and msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                    accepted = msg.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
+                    return {
+                        "armed": request.arm if accepted else not request.arm,
+                        "accepted": accepted,
+                        "result": msg.result,
+                    }
+
+            return {"armed": not request.arm, "accepted": False,
+                    "detail": "no acknowledgment from the flight controller"}
+    except (RuntimeError, TimeoutError) as error:
+        raise HTTPException(502, f"arm/disarm failed: {error}")
 
 
 @app.get("/sessions")

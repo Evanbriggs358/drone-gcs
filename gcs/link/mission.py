@@ -24,6 +24,8 @@ mavlink = mavutil.mavlink
 
 #: Altitudes are relative to the launch point, not to sea level.
 FRAME_RELATIVE = mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+#: Altitudes are above the terrain surface, using SRTM data on the FC.
+FRAME_TERRAIN = mavlink.MAV_FRAME_GLOBAL_TERRAIN_ALT_INT
 
 CMD_WAYPOINT = mavlink.MAV_CMD_NAV_WAYPOINT
 CMD_TAKEOFF = mavlink.MAV_CMD_NAV_TAKEOFF
@@ -82,6 +84,7 @@ def build_mission(
     takeoff_alt_m: float | None = None,
     trigger_distance_m: float | None = None,
     home: tuple[float, float] | None = None,
+    terrain: bool = False,
 ) -> list[MissionItem]:
     """Assemble a complete AUTO mission from a survey plan.
 
@@ -105,6 +108,7 @@ def build_mission(
         trigger_distance_m if trigger_distance_m is not None else plan.photo_spacing_m
     )
     home_lat, home_lon = home if home else (plan.waypoints[0].lat, plan.waypoints[0].lon)
+    nav_frame = FRAME_TERRAIN if terrain else FRAME_RELATIVE
 
     items: list[MissionItem] = []
 
@@ -115,11 +119,13 @@ def build_mission(
     # on upload, but the protocol requires the entry to exist.
     add(CMD_WAYPOINT, x=int(home_lat * 1e7), y=int(home_lon * 1e7), z=0.0)
 
-    add(CMD_TAKEOFF, x=int(home_lat * 1e7), y=int(home_lon * 1e7), z=altitude)
+    add(CMD_TAKEOFF, x=int(home_lat * 1e7), y=int(home_lon * 1e7), z=altitude,
+        frame=nav_frame)
     add(CMD_CAM_TRIGG_DIST, param1=trigger)
 
     for wp in plan.waypoints:
-        add(CMD_WAYPOINT, x=int(wp.lat * 1e7), y=int(wp.lon * 1e7), z=wp.alt_m)
+        add(CMD_WAYPOINT, x=int(wp.lat * 1e7), y=int(wp.lon * 1e7), z=wp.alt_m,
+            frame=nav_frame)
 
     add(CMD_CAM_TRIGG_DIST, param1=0.0)
     add(CMD_RTL)
