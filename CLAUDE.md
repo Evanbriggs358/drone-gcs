@@ -5,7 +5,7 @@ mapping drone.
 
 **Read [SOFTWARE_HANDOFF.md](SOFTWARE_HANDOFF.md) before starting work.** It has the
 task list and the current hardware. Where README, HARDWARE, PLAN or SPEC disagree with
-it, the handoff is right: they still describe the old Kakute H7.
+it, the handoff is right.
 
 ## Safety rules
 

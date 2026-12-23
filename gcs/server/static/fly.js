@@ -111,8 +111,8 @@
     banner.classList.remove("hidden");
     banner.innerHTML =
       `<b>SIMULATION — THIS IS NOT A REAL AIRCRAFT.</b> ` +
-      `<span>Every reading below describes a simulation: ${reasons.join("; ")}. ` +
-      `Connected to <code>${endpoint}</code>.</span>`;
+      `<span>Every reading below describes a simulation: ${reasons.join("; ")}.` +
+      `${endpoint ? ` Connected to <code>${endpoint}</code>.` : ""}</span>`;
   }
 
   function showCamera(camera) {

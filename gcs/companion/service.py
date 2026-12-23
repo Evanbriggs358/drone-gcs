@@ -50,16 +50,22 @@ from .terrain import SrtmTileCache, handle_terrain_request
 log = logging.getLogger(__name__)
 
 #: Where captured flights are stored on the Pi.
-PHOTO_ROOT = Path(os.environ.get("DRONE_PHOTO_ROOT", "/home/pi/flights"))
+PHOTO_ROOT = Path(os.environ.get("DRONE_PHOTO_ROOT", Path.home() / "flights"))
 
-#: MAVLink endpoint for the flight controller. The Pi talks to the Kakute over
-#: a serial UART; a TCP endpoint is used when testing against SITL.
+#: MAVLink endpoint for the flight controller. The Pi talks to it over a
+#: serial UART. A network address means a MAVLink router, or SITL when testing.
 FC_ENDPOINT = os.environ.get("DRONE_FC_ENDPOINT", "/dev/serial0")
 FC_BAUD = int(os.environ.get("DRONE_FC_BAUD", "921600"))
 
 #: Set when running off-hardware, so a laptop can exercise the service.
 USE_FAKE_CAMERA = os.environ.get("DRONE_FAKE_CAMERA", "").lower() in {"1", "true", "yes"}
+#: Set when the flight controller is a simulator. Its address cannot tell us: a real
+#: one behind a MAVLink router on the Pi has a local address too.
+SIMULATOR = os.environ.get("DRONE_SIMULATOR", "").lower() in {"1", "true", "yes"}
 
+
+#: How long to wait for the answer only a simulator gives. Long enough to ask twice.
+SIMULATOR_ANSWER_S = 1.5
 
 #: A jump in the autopilot's image numbers up to this size means lost triggers. A
 #: larger one, or a step backwards, means the flight controller restarted.
@@ -400,6 +406,10 @@ class CaptureWorker:
                 self._last_heard = time.monotonic()
                 self.telemetry.resume()
 
+    def reported_param(self, name: str) -> float | None:
+        """The last value heard for a parameter, without asking for it."""
+        return self._params.get(name)
+
     def read_param(self, name: str, timeout_s: float = 3.0) -> float | None:
         """Ask the flight controller for one parameter. Reads only, never writes.
 
@@ -547,6 +557,18 @@ worker = CaptureWorker(
 _mdns_info = None
 
 
+def _network_addresses() -> list[str]:
+    """This computer's IPv4 addresses that others can reach."""
+    import ifaddr  # installed with zeroconf
+
+    return [
+        ip.ip
+        for adapter in ifaddr.get_adapters()
+        for ip in adapter.ips
+        if ip.is_IPv4 and not ip.ip.startswith("127.")
+    ]
+
+
 def _register_mdns(port: int = 8001) -> None:
     """Advertise the companion service so the GCS can find us automatically."""
     global _mdns_info
@@ -554,14 +576,16 @@ def _register_mdns(port: int = 8001) -> None:
         from zeroconf import ServiceInfo, Zeroconf
         import socket
 
-        hostname = socket.gethostname()
-        local_ip = socket.gethostbyname(hostname)
+        # Not gethostbyname: on Raspberry Pi OS that answers 127.0.1.1.
+        addresses = _network_addresses()
+        if not addresses:
+            return
         _mdns_info = (
             Zeroconf(),
             ServiceInfo(
                 "_dronegcs._tcp.local.",
                 f"drone-gcs-companion._dronegcs._tcp.local.",
-                addresses=[socket.inet_aton(local_ip)],
+                addresses=[socket.inet_aton(a) for a in addresses],
                 port=port,
                 properties={"path": "/health"},
             ),
@@ -646,14 +670,8 @@ def _simulated_reasons() -> list[str]:
     reasons = []
     if USE_FAKE_CAMERA or type(worker.camera).__name__ == "FakeCamera":
         reasons.append("the camera is simulated, not a real Pi Camera")
-    endpoint = FC_ENDPOINT.lower()
-    if endpoint.startswith(("tcp:", "udp:", "tcpin:")):
-        if "127.0.0.1" in endpoint or "localhost" in endpoint:
-            reasons.append(
-                "the flight controller is a simulator on this computer, not an aircraft"
-            )
-        else:
-            reasons.append("the flight controller is reached over the network, not a serial port")
+    if SIMULATOR or worker.reported_param("SIM_SPEEDUP") is not None:
+        reasons.append("the flight controller is a simulator, not an aircraft")
     return reasons
 
 
@@ -765,7 +783,19 @@ def stop_session() -> dict:
     }
 
 
-def _test_camera() -> tuple[bool, str, str | None]:
+def _ask_if_simulator() -> bool:
+    """Ask the aircraft itself, in case DRONE_SIMULATOR was forgotten.
+
+    Only a simulator has this parameter. A real aircraft stays silent, so it costs a
+    short wait each time; a simulator is only asked once.
+    """
+    return (
+        worker.reported_param("SIM_SPEEDUP") is not None
+        or worker.read_param("SIM_SPEEDUP", SIMULATOR_ANSWER_S) is not None
+    )
+
+
+def _test_camera(simulator: bool) -> tuple[bool, str, str | None]:
     """Take a real photo. Returns whether it worked, what to say, and any warning."""
     if worker.vehicle.armed:
         return False, "Not tested: the aircraft is armed, so the camera is kept for photos", None
@@ -780,9 +810,7 @@ def _test_camera() -> tuple[bool, str, str | None]:
         return False, f"Test photo failed: {error}", None
 
     if type(worker.camera).__name__ == "FakeCamera":
-        # Asked of the aircraft, not guessed from the address: a real one behind a
-        # MAVLink router looks local. Only a simulator has this parameter.
-        if worker.read_param("SIM_SPEEDUP") is None:
+        if not simulator:
             return False, ("Simulated camera. It takes no real photos, and the flight "
                            "controller did not say it is a simulator"), None
         detail += ", from a simulated camera"
@@ -828,7 +856,8 @@ def preflight(request: PreflightRequest) -> dict:
     from ..link.preflight import SETTINGS, run_preflight
 
     usage = shutil.disk_usage(PHOTO_ROOT if PHOTO_ROOT.exists() else Path.home())
-    camera_ok, camera_detail, camera_warning = _test_camera()
+    simulator = not worker.vehicle.armed and _ask_if_simulator()
+    camera_ok, camera_detail, camera_warning = _test_camera(simulator)
     settings, waypoints, mission_problem = {}, 0, "The mission could not be read"
     try:
         if worker.vehicle.armed:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from gcs.offload import CompanionClient, CompanionError, OffloadResult, PhotoTransfer
+from gcs.offload import DEFAULT_CANDIDATES, CompanionClient, CompanionError, OffloadResult, PhotoTransfer
 
 
 class StubClient(CompanionClient):
@@ -245,3 +245,33 @@ def test_preflight_sends_the_plan(monkeypatch):
         CompanionClient, "_read_json", lambda self, r: sent.append(json.loads(r.data)) or {})
     client.preflight({"altitude_m": 40}, 60)
     assert sent == [{"plan": {"altitude_m": 40}, "estimated_photos": 60}]
+
+
+def test_the_pi_is_looked_for_on_its_own_hotspot(monkeypatch):
+    assert "10.42.0.1" in DEFAULT_CANDIDATES[0]  # first: each other one costs 2 s
+    monkeypatch.setattr(CompanionClient, "_discover_mdns", classmethod(lambda cls, **k: None))
+
+    def health(self):
+        if "10.42.0.1" not in self.base_url:
+            raise CompanionError("nothing there")
+
+    monkeypatch.setattr(CompanionClient, "health", health)
+    assert CompanionClient.discover().base_url == "http://10.42.0.1:8001"
+
+
+@pytest.mark.parametrize("body, expected", [
+    (b'{"detail": "2 waypoints fall outside the boundary"}', "2 waypoints fall outside"),
+    (b'{"detail": [{"msg": "bad field"}]}', "422"),
+    (b"<html>", "422"),
+])
+def test_a_refusal_says_why(monkeypatch, body, expected):
+    import io
+    import urllib.error
+    import urllib.request
+
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 422, "Unprocessable", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    with pytest.raises(CompanionError, match=expected):
+        CompanionClient("http://stub").health()

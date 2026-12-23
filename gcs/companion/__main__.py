@@ -8,8 +8,9 @@ deploy/drone-companion.service. Run it directly for testing:
 Environment:
     DRONE_FC_ENDPOINT   serial device or MAVLink URL (default /dev/serial0)
     DRONE_FC_BAUD       serial baud rate (default 921600)
-    DRONE_PHOTO_ROOT    where flights are stored (default /home/pi/flights)
+    DRONE_PHOTO_ROOT    where flights are stored (default ~/flights)
     DRONE_FAKE_CAMERA   set to 1 to run without a real camera
+    DRONE_SIMULATOR     set to 1 when the flight controller is a simulator
 """
 
 from __future__ import annotations

@@ -1,45 +1,31 @@
 # Companion service for the drone-gcs mapping platform.
 #
-# Install on the Raspberry Pi:
-#
-#   sudo cp deploy/drone-companion.service /etc/systemd/system/
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now drone-companion
-#
-# Check it:
+# This is a template. deploy/install-pi.sh --service fills in the @...@ parts for the
+# account that runs it, and installs it. Copying it by hand will not work.
 #
 #   systemctl status drone-companion
 #   journalctl -u drone-companion -f
-#
-# This is what removes the SSH-and-launch-a-script step: the service is running
-# before you reach the flight line, and restarts itself if it ever dies.
 
 [Unit]
 Description=drone-gcs companion service (capture and geotagging)
+# Order only. The service must not depend on a MAVLink router: it normally opens the
+# serial port itself, and it keeps retrying if the flight controller is not there yet.
 After=network.target mavlink-router.service
-Requires=mavlink-router.service
-Wants=network.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/drone-gcs
-
-# Connect to mavlink-router's TCP server, not the raw UART (mavlink-router owns it).
-Environment=DRONE_FC_ENDPOINT=tcp:127.0.0.1:5760
-Environment=DRONE_FC_BAUD=921600
-Environment=DRONE_PHOTO_ROOT=/home/pi/flights
-# picamera2 is installed system-wide by Raspberry Pi OS, so the service runs
-# against the system interpreter rather than an isolated virtualenv.
-ExecStart=/usr/bin/python3 -m gcs.companion --host 0.0.0.0 --port 8001
+User=@USER@
+WorkingDirectory=@REPO@
+Environment=PYTHONUNBUFFERED=1
+Environment=DRONE_PHOTO_ROOT=@HOME@/flights
+# Settings for this aircraft, kept when the service is installed again.
+EnvironmentFile=-/etc/drone-companion.env
+ExecStart=@REPO@/.venv/bin/python -m gcs.companion --host 0.0.0.0 --port 8001
 
 # A crash mid-flight must not end the mission's imagery. Restart always, and
 # quickly, since the capture loop reconnects to the flight controller by itself.
 Restart=always
 RestartSec=3
-
-StandardOutput=journal
-StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

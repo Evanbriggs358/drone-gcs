@@ -18,13 +18,13 @@ complete; hardware bring-up is blocked on the aircraft.
 | 4-in-1 ESC | Motor drive |
 | EMAX ECO II 2807 1300KV ×4 | Propulsion |
 | 7" props | Thrust |
-| FlySky FS-i6X + FS-iA6B RC | **Manual override / abort — the safety link.** iBus protocol on Kakute RX6 pad. FLTMODE_CH=5 for autonomous / hover / manual mode switching |
+| FlySky FS-i6X + FS-iA6B RC | **Manual override / abort — the safety link.** Receiver on `SERIAL2`. FLTMODE_CH=5 for autonomous / hover / manual mode switching |
 | Holybro GPS + magnetometer | Position and heading |
-| Holybro Kakute H7 v1.5 | Flight controller; owns stabilization and the mission. ArduPilot Copter 4.7.0 (reflashed from INAV — see §2.4) |
+| Matek H7A3-SLIM | Flight controller; owns stabilization and the mission. ArduCopter 4.7.3 |
 | Raspberry Pi 4B | Companion computer; mission relay, camera, geotagging, file store |
 | Pi Camera Module 3 (IMX708, 12 MP) | Mapping payload |
 
-Kakute H7 ↔ Pi 4B over serial (UART, MAVLink). Pi 4B ↔ laptop over WiFi.
+Matek H7A3-SLIM ↔ Pi 4B over serial (UART, MAVLink). Pi 4B ↔ laptop over WiFi.
 
 Confirmed part numbers, and the issues found reviewing them — carbon-fibre RF
 attenuation, RC-link interference, compass siting, and endurance limits — are in
@@ -40,7 +40,7 @@ The previous system flew by streaming `SET_POSITION_TARGET_GLOBAL_INT` from the 
 which puts the companion computer in the loop for every waypoint (ArduPilot GUIDED
 mode). If WiFi drops mid-flight, the aircraft loiters until a failsafe fires.
 
-**v1 instead writes a true AUTO mission into the Kakute's own mission storage.**
+**v1 instead writes a true AUTO mission into the flight controller's own mission storage.**
 Camera triggering is done by ArduPilot's `CAM_TRIGG_DIST` (shutter every N metres).
 
 Consequences:
@@ -82,29 +82,12 @@ The planner therefore supports three patterns, chosen by mission goal:
 The Camera Module 3 is fixed-mount, so oblique requires physically angling the
 mount. Noted as a hardware follow-up, not a v1 blocker.
 
-### 2.4 Firmware: INAV → ArduPilot
+### 2.4 Firmware: ArduPilot
 
-The original blueprint described the Kakute H7 as an ArduPilot controller, but the
-existing `capture_daemon.py` talks **MSP** and shares its serial port with **INAV
-Configurator**. MSP is INAV/Betaflight's protocol. The aircraft has therefore been
-flying **INAV**, and the blueprint's MAVLink/ArduPilot description was inaccurate.
-
-**Decision: reflash to ArduPilot.** This makes §2.1's AUTO-mission design valid —
-ArduPilot has mature waypoint missions and `CAM_TRIGG_DIST`, neither of which INAV
-offers in an equivalent form. It also means the entire ecosystem of Mission Planner,
-QGroundControl, pymavlink, and SITL becomes available for development and debugging.
-
-Cost: a full reflash, complete recalibration, and re-tune of a flying aircraft. It is
-reversible — an INAV `dump all` taken beforehand restores the old setup.
-
-**Board target must be confirmed from the silkscreen before flashing.** ArduPilot's
-`KakuteH7` target covers the H7 **V1**; `KakuteH7Mini` covers the Mini **v1.1 and
-v1.5**; V2 is separate again. "Kakute H7 v1.5" most likely indicates a **Mini v1.5**,
-but this must be verified against the physical board, not assumed.
-
-Consequence for the Pi: the flight-controller half of `capture_daemon.py` is
-invalidated (MSP → MAVLink). The camera half largely survives. See
-[PLAN.md](PLAN.md).
+The aircraft first flew INAV on a Holybro Kakute H7. It now has a Matek H7A3-SLIM
+running ArduCopter 4.7.3. That makes §2.1's AUTO-mission design possible: ArduPilot has
+mature waypoint missions and `CAM_TRIGG_DIST`, which INAV has no equivalent for, and it
+brings Mission Planner, QGroundControl, pymavlink, and SITL for development.
 
 ### 2.5 Data lives outside OneDrive
 
@@ -124,28 +107,27 @@ Default data root: `C:\DroneData\flights\`.
 │   three.js (3D)                      • file store                              │
 │   no build step                      • ODM orchestration (Docker)              │
 │                                                                                │
-│   Mission Planner  ──UDP 14550──▶ (calibration, setup, parameter tuning)       │
+│   Mission Planner  ──USB-C──▶ (calibration, setup, parameter tuning)           │
 │                                                                                │
 └────────────────────────────────────┬───────────────────────────────────────────┘
                                      │ WiFi (HTTP + UDP)
 ┌────────────────────────────────────▼───────────────────────────────────────────┐
 │  Raspberry Pi 4B (systemd, starts on boot)                                     │
 │                                                                                │
-│   mavlink-router ── /dev/serial0 ── Kakute H7                                  │
-│     ├─ TCP :5760 ──▶ companion service (Python, FastAPI)                       │
-│     │                  • picamera2 capture + EXIF geotag                        │
-│     │                  • SRTM terrain server                                    │
-│     │                  • telemetry stream, photo store, offload endpoints       │
-│     └─ UDP :14550 ──▶ Mission Planner / QGroundControl (any host on WiFi)      │
+│   companion service (Python, FastAPI) ── /dev/serial0 ── Matek H7A3-SLIM       │
+│     • picamera2 capture + EXIF geotag                                          │
+│     • telemetry stream, photo store, offload endpoints                         │
+│                                                                                │
+│   mavlink-router, optional: takes over /dev/serial0 and shares the link        │
+│     ├─ TCP :5760 ──▶ companion service                                         │
+│     └─ UDP :14550 ──▶ Mission Planner / QGroundControl                         │
 │                                                                                │
 └────────────────────────────────────┬───────────────────────────────────────────┘
                                      │ UART / MAVLink (921600 baud)
                           ┌──────────▼──────────┐
-                          │  Kakute H7 (ArduPilot  │ ──▶ ESC ──▶ motors
-                          │  Copter 4.7.0)         │
-                          └────────────────────────┘
-
-USB-C port is physically dead — mavlink-router is the only path to the FC.
+                          │  Matek H7A3-SLIM    │ ──▶ ESC ──▶ motors
+                          │  ArduCopter 4.7.3   │
+                          └─────────────────────┘
 ```
 
 ### Stack rationale
@@ -182,7 +164,7 @@ USB-C port is physically dead — mavlink-router is the only path to the FC.
 
 - Satellite basemap; draw the survey polygon by clicking
 - Inputs: altitude, front overlap, side overlap, ground speed, grid heading,
-  pattern (nadir / crosshatch), terrain following, expected wind speed
+  pattern (nadir / crosshatch), expected wind speed
 - Live-computed as parameters change:
   - **Ground sample distance** in cm/px
   - photo count, total path distance, estimated flight time
@@ -191,10 +173,6 @@ USB-C port is physically dead — mavlink-router is the only path to the FC.
 - Generated grid drawn over the map before upload
 - Takeoff/land point, RTL altitude, geofence polygon, max altitude
 - Save, name, reload, and delete named survey sites
-- **Terrain following** — when enabled, waypoint altitudes use
-  `MAV_FRAME_GLOBAL_TERRAIN_ALT_INT` (frame 10) so the FC maintains altitude above
-  ground using SRTM data, not above the launch point. The companion Pi serves
-  SRTM `.hgt` tiles to the FC via `TERRAIN_REQUEST`/`TERRAIN_DATA`
 
 **GSD math** (Camera Module 3, IMX708 — 4608×2592, 1.4 µm pixel, 4.74 mm focal):
 
@@ -318,5 +296,5 @@ C:\DroneData\flights\2026-08-02_143012_north-field\
 Resolved:
 - The old Pi code is `capture_daemon.py` — a passive MSP geotagging trigger
   with no flight control. Its camera design is worth keeping; its FC interface is not.
-- **Pi network setup** — phone hotspot; mDNS discovery with manual URL fallback.
+- **Pi network setup** — its own hotspot at `10.42.0.1`; found by address or mDNS, with manual URL fallback.
   The GCS auto-reconnects when the link drops.

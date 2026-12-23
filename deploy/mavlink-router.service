@@ -1,33 +1,17 @@
-# MAVLink router — bridges the Kakute H7 FC to the network.
-#
-# This is the foundational link: the FC's USB port is dead, so all access
-# (Mission Planner, drone-gcs companion, QGroundControl) goes through this
-# bridge. It must start before the companion service.
-#
-# Install on the Raspberry Pi:
-#
-#   sudo cp deploy/mavlink-router.service /etc/systemd/system/
-#   sudo cp deploy/mavlink-router.conf /etc/mavlink-router/main.conf
-#   sudo mkdir -p /etc/mavlink-router
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now mavlink-router
-#
-# The companion service depends on this via After/Requires, so enabling
-# mavlink-router is enough — systemd starts it in the right order.
+# MAVLink router: shares the flight controller's serial link between the companion
+# service and Mission Planner. Optional. Setup steps are in mavlink-router.conf.
 
 [Unit]
-Description=MAVLink router (FC serial to network bridge)
+Description=MAVLink router (flight controller serial to network bridge)
 After=network.target
 Before=drone-companion.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/mavlink-routerd --conf /etc/mavlink-router/main.conf
+# Where a build from source installs it.
+ExecStart=/usr/bin/env mavlink-routerd --conf-file /etc/mavlink-router/main.conf
 Restart=always
 RestartSec=2
-
-StandardOutput=journal
-StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

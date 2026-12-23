@@ -18,7 +18,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-SRTM_DIR = Path(os.environ.get("DRONE_SRTM_DIR", "/home/pi/srtm"))
+SRTM_DIR = Path(os.environ.get("DRONE_SRTM_DIR", Path.home() / "srtm"))
 
 SRTM1_SIZE = 3601
 SRTM3_SIZE = 1201

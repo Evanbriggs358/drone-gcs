@@ -94,7 +94,7 @@ Combined with:
   geotagging driven by SITL's simulated position, downlink streaming
 
 …roughly **85% of the app can be finished before the drone is touched.** What genuinely
-requires hardware: serial wiring to the Kakute, sensor calibration, real camera
+requires hardware: serial wiring to the flight controller, sensor calibration, real camera
 focus/exposure, WiFi range behaviour, and flight testing.
 
 ---
@@ -244,7 +244,7 @@ the installed dialect.
   all working in the app
 
 ### Sprint 7 — Hardware integration *(needs the drone)*
-- Real serial link Pi ↔ Kakute, real camera
+- Real serial link Pi ↔ Matek H7A3-SLIM, real camera
 - Field WiFi range testing
 - Progressive flight validation
 
@@ -254,30 +254,12 @@ the installed dialect.
 
 **Order matters. Do not skip the motor test (step 7).**
 
-### 1. Identify the board ✅
-Full-size Kakute H7 v1.5, confirmed from silkscreen. ArduPilot target: `KakuteH7`.
-
-### 2. Back up INAV config — skipped
-Full chip erase during flash. INAV is gone, no `dump all` saved. Not going back to
-INAV. Wiring notes (motor order, ESC protocol, UART assignments) are in HARDWARE.md.
-
-### 3. Flash ArduPilot ✅
-ArduPilot Copter 4.7.0 flashed via **STM32CubeProgrammer in DFU mode** with
-`with_bl.hex` for `KakuteH7`. The USB-C port is physically dead (connector detached
-from the board), so Mission Planner's USB flasher was not an option. DFU over the
-STM32's boot pins was the correct path. Verified successfully.
-
-### 3.5. Pi MAVLink bridge ⬜ **← current step**
-The dead USB port means Mission Planner cannot connect directly. All FC access goes
-through the Pi. Set up `mavlink-router` on the Pi:
-
-- Reads the FC over `/dev/ttyS0` (Pi GPIO UART)
-- Forwards MAVLink over the hotspot WiFi so Mission Planner and drone-gcs can connect
-- See `deploy/mavlink-router.conf` for the configuration
-- This must be working before any Mission Planner setup step
+### 1–3. Flight controller ✅
+A Matek H7A3-SLIM running ArduCopter 4.7.3 replaced the original Kakute H7, whose USB
+connector had come off. Wiring and settings are in HARDWARE.md, finding 7.
 
 ### 4. Frame and initial setup ⬜
-Mission Planner setup wizard (connected over WiFi via step 3.5). Frame class **Quad**,
+Mission Planner setup wizard, connected over USB-C. Frame class **Quad**,
 frame type **X**. The deadcat arm asymmetry is handled by the controller — X is correct.
 
 ### 5. Sensor calibration ⬜
@@ -287,7 +269,7 @@ frame type **X**. The deadcat arm asymmetry is handled by the controller — X i
 - Confirm satellite count and HDOP outdoors before trusting anything
 
 ### 6. Radio, ESC, battery ⬜
-- Radio calibration (iBus from FS-iA6B → Kakute RX6)
+- Radio calibration (FS-iA6B on `SERIAL2`)
 - `FLTMODE_CH=5` — three-position switch: AUTO / LOITER / STABILIZE
 - `RC7_OPTION=31` — SwD as motor emergency stop
 - ESC protocol and calibration
@@ -309,8 +291,9 @@ service and camera:
 1. Run `python -m gcs.companion` by hand, confirm `/health`
 2. Fix whatever `PiCameraModule3` gets wrong. Capture one frame to disk.
 3. Time a full-resolution capture; update `min_capture_interval_s`
-4. Bench-test triggering: set `CAM1_TRIGG_DIST`, walk the aircraft around, confirm
-   photos appear with sensible geotags
+4. Bench-test triggering, props off: set `CAM_AUTO_ONLY` to 0 and `CAM1_TRIGG_DIST` to
+   about 5, walk the aircraft around, confirm photos appear with sensible geotags, then
+   set them back to 1 and 0
 5. Install the systemd unit
 
 ### 10. Progressive flight testing ⬜
@@ -321,7 +304,7 @@ open area → full mapping missions. Do not jump to a mapping mission on day one
 
 ## From simulator to real aircraft
 
-SITL runs the actual ArduPilot flight code and speaks the same MAVLink the Kakute
+SITL runs the actual ArduPilot flight code and speaks the same MAVLink the aircraft
 will, so most of the stack moves across untouched. What follows is an honest
 account of what does not.
 
@@ -338,6 +321,7 @@ was exercised against real ArduPilot, just running on a laptop.
 | `DRONE_FC_ENDPOINT` | `tcp:127.0.0.1:5762` | `/dev/serial0` |
 | `DRONE_FC_BAUD` | n/a | `921600` |
 | `DRONE_FAKE_CAMERA` | `1` | unset |
+| `DRONE_SIMULATOR` | `1` | unset |
 
 ### Untested — expect problems here first
 
@@ -349,7 +333,7 @@ was exercised against real ArduPilot, just running on a laptop.
    real figure, so `max_ground_speed_ms` stops being a guess.
 3. **Sustained write speed.** ~5 MB per photo every ~1.7 s is roughly 3 MB/s to
    the microSD, continuously.
-4. **The serial link.** Wiring, baud, and `SERIALn_PROTOCOL=2` on the Kakute.
+4. **The serial link.** Wiring, baud, and `SERIAL4_PROTOCOL=2` on the Matek.
    SITL used TCP, so none of this has been exercised.
 5. **Real GNSS behaviour.** SITL reports `RTK_FIXED` with 10 satellites
    immediately. Expect a slower fix and worse HDOP outdoors; the pre-flight
@@ -366,9 +350,8 @@ Confirmed necessary during SITL testing:
   trigger is a *decision*, broadcast over MAVLink, and the Pi acts on it.
 - `AUTO_OPTIONS` bit 1 — otherwise an armed aircraft waits for throttle input
   that an autonomous launch never provides.
-- `SERIALn_PROTOCOL = 2` on the UART going to the Pi.
-- Waypoint speed is `WP_SPD` (m/s) on current firmware, `WPNAV_SPEED` (cm/s) on
-  older. The code tries both.
+- `SERIAL4_PROTOCOL = 2` for the link to the Pi.
+- Waypoint speed is `WP_SPD` (m/s) on 4.7. Uploading a mission sets it.
 
 ### Software bring-up order on the Pi
 
@@ -376,9 +359,10 @@ Confirmed necessary during SITL testing:
 2. Fix whatever `PiCameraModule3` gets wrong. Capture one frame to disk.
 3. Time a full-resolution capture; update `min_capture_interval_s`.
 4. Wire the UART, confirm `/health` reports the link connected.
-5. Bench-test triggering: set `CAM1_TRIGG_DIST`, walk the aircraft around, and
-   confirm photos appear with sensible geotags.
-6. Only then install the systemd unit and fly.
+5. Bench-test triggering, props off: set `CAM_AUTO_ONLY` to 0 and `CAM1_TRIGG_DIST` to
+   about 5, walk the aircraft around, and confirm photos appear with sensible geotags.
+   Afterwards set `CAM1_TRIGG_DIST` back to 0 and `CAM_AUTO_ONLY` back to 1.
+6. Only then install the service (`deploy/install-pi.sh --service`) and fly.
 
 ## Flight-log diagnostics ✅ **DONE** (SPEC Phase E2)
 
@@ -395,7 +379,7 @@ diagnoses and prevents flying into a known-bad state.
 ## What is left
 
 The ground station software is complete. Everything needed for a real mapping flight
-exists and is proven in simulation. 370 tests pass. Remaining work is
+exists and is proven in simulation. Remaining work is
 hardware-dependent:
 
 - **Hardware bring-up** — the sequence above. Blocked on the aircraft.
@@ -403,21 +387,18 @@ hardware-dependent:
   and impossible to execute off a Pi.
 - **Measured capture duration** — needed to replace the guessed
   `min_capture_interval_s` and make the speed limits real.
-- **FlySky RC configuration** — iBus on Kakute RX6, FLTMODE_CH=5 for three-position
+- **FlySky RC configuration** — receiver on `SERIAL2`, FLTMODE_CH=5 for three-position
   mode switch (autonomous / hover / manual).
-- **SRTM tiles** — download `.hgt` files for the flight area to `/home/pi/srtm`
-  before using terrain following.
 - GPU-accelerated ODM, worth setting up once real surveys make the hours matter.
 
 ## Resolved since initial plan
 
 - ✅ Saving and reloading named survey sites
 - ✅ Reconstruction triggered from the browser
-- ✅ Field networking: phone hotspot with mDNS discovery and auto-reconnect
+- ✅ Field networking: the Pi's own hotspot, found by address or mDNS, with auto-reconnect
 - ✅ In-flight controls (pause, resume, RTL, land, arm, disarm)
 - ✅ GCS-side telemetry recording
 - ✅ Live camera preview
-- ✅ Terrain following with SRTM data
 - ✅ Battery gauge with low-battery warnings
 - ✅ Wind estimation in telemetry and planning
 - ✅ Coverage analysis map layer

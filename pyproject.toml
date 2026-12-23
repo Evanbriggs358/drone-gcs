@@ -2,7 +2,8 @@
 name = "drone-gcs"
 version = "0.1.0"
 description = "Ground control station for a 7-inch Deadcat autonomous mapping platform"
-requires-python = ">=3.12"
+# The Raspberry Pi runs Bookworm, which has 3.11.
+requires-python = ">=3.11"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

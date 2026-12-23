@@ -120,6 +120,7 @@ def connect(tmp_path, monkeypatch):
         workers.append(worker)
         monkeypatch.setattr(_svc, "worker", worker)
         monkeypatch.setattr(_svc, "PHOTO_ROOT", tmp_path)
+        monkeypatch.setattr(_svc, "SIMULATOR_ANSWER_S", 0.1)
         monkeypatch.setattr(worker, "_connect", lambda: aircraft)
         monkeypatch.setattr(worker.telemetry, "update", lambda link: None)
         worker.start()
@@ -232,7 +233,7 @@ def test_an_unreadable_mission_blocks(connect, monkeypatch):
     worker = connect(Aircraft(items(), lose=999))
     real = worker.read_mission
     monkeypatch.setattr(worker, "read_mission", lambda: real(stall_s=0.05))
-    monkeypatch.setattr(worker, "read_params", lambda names, timeout_s=0: {})
+    monkeypatch.setattr(worker, "read_params", lambda names, timeout_s=0: dict.fromkeys(names))
     assert "could not be read" in run()["Mission"]["detail"]
 
 
@@ -273,9 +274,7 @@ def test_a_featureless_photo_warns(connect, colour, look):
 
 def test_a_simulated_camera_blocks_a_real_aircraft_even_behind_a_router(connect, monkeypatch):
     monkeypatch.setattr(_svc, "FC_ENDPOINT", "udp:127.0.0.1:14550")
-    worker = connect(Aircraft(), FakeCamera())
-    real = worker.read_param
-    monkeypatch.setattr(worker, "read_param", lambda name: real(name, timeout_s=0.05))
+    connect(Aircraft(), FakeCamera())
     check = run()["Camera"]
     assert check["blocking"] and "Simulated camera" in check["detail"]
 
@@ -336,3 +335,52 @@ def test_a_test_photo_that_arrives_late_is_cleared_next_time(connect, tmp_path):
     connect(Aircraft())
     run()
     assert list(tmp_path.iterdir()) == []
+
+
+# -- simulated or real ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("endpoint", ["/dev/serial0", "tcp:127.0.0.1:5760", "udp:0.0.0.0:14550"])
+def test_a_real_aircraft_is_never_labelled_a_simulation(connect, monkeypatch, endpoint):
+    monkeypatch.setattr(_svc, "FC_ENDPOINT", endpoint)
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    connect(Aircraft())
+    run()
+    assert _svc._simulated_reasons() == []
+
+
+def test_a_simulator_is_labelled_by_the_setting_or_by_its_own_answer(connect, monkeypatch):
+    connect(Aircraft())
+    monkeypatch.setattr(_svc, "SIMULATOR", True)
+    assert "simulator" in _svc._simulated_reasons()[0]
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    connect(Aircraft(simulator=True), FakeCamera())
+    run()
+    assert len(_svc._simulated_reasons()) == 2  # the camera, and the aircraft
+
+
+def test_a_simulator_with_a_real_camera_is_still_labelled(connect, monkeypatch):
+    """A real Pi pointed at a simulator, with the setting forgotten."""
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    connect(Aircraft(simulator=True), PiCamera())
+    run()
+    assert _svc._simulated_reasons() == ["the flight controller is a simulator, not an aircraft"]
+
+
+def test_the_address_announced_is_one_others_can_reach(monkeypatch):
+    import ifaddr
+
+    adapters = [SimpleNamespace(ips=[SimpleNamespace(ip="127.0.1.1", is_IPv4=True)]),
+                SimpleNamespace(ips=[SimpleNamespace(ip="10.42.0.1", is_IPv4=True),
+                                     SimpleNamespace(ip=("fe80::1", 0, 2), is_IPv4=False)])]
+    monkeypatch.setattr(ifaddr, "get_adapters", lambda: adapters)
+    assert _svc._network_addresses() == ["10.42.0.1"]
+
+    import zeroconf
+
+    announced = []
+    monkeypatch.setattr(zeroconf, "Zeroconf", lambda: SimpleNamespace(
+        register_service=announced.append, unregister_service=lambda _: None, close=lambda: None))
+    _svc._register_mdns()
+    _svc._unregister_mdns()
+    assert announced[0].parsed_addresses() == ["10.42.0.1"]

@@ -10,7 +10,7 @@ Confirmed component list with the issues found while reviewing it. Companion to
 | Component | Part | Notes |
 |---|---|---|
 | Frame | [Pyrodrone Source One V3 7" Long Range, 6 mm deadcat arms](https://pyrodrone.com/products/pyrodrone-source-one-v3-7-long-range-frame-6mm-v0-2-deadcat-arms) | Carbon fibre — see RF findings below |
-| Flight controller | [Holybro Kakute H7](https://holybro.com/products/kakute-h7) | Currently INAV; reflashing to ArduPilot |
+| Flight controller | Matek H7A3-SLIM | ArduCopter 4.7.3, USB-C works. Replaced a Holybro Kakute H7 |
 | ESC | [Holybro Tekko32 F4 Metal 4in1 65A](https://holybro.com/products/tekko32-f4-metal-4in1-65a-esc-65a) | BLHeli32, DShot, built-in current sensor |
 | Motors | [EMAX ECO II 2807 1300KV](https://www.readymaderc.com/products/details/emax-eco-ii-2807-brushless-motor-1300kv) ×4 | Standard 6S 7" long-range pairing |
 | Props | [HQProp 7×4.5 2-blade](https://www.amazon.com/HQProp-7X4-5-2-Blade-Propeller-Set/dp/B09TDV17JY) | |
@@ -32,10 +32,9 @@ Carbon fibre is electrically conductive and heavily attenuates 2.4/5 GHz. The Pi
 onboard antenna is a chip antenna on the PCB. Mounted inside the Source One frame it
 will manage tens of metres, not the hundreds needed to monitor a survey grid.
 
-**Current approach: a phone hotspot**, with no external antenna on the Pi. Note that
-cell coverage at the field is irrelevant to this link — the hotspot is a local network
-and the Pi and laptop talk directly across it. Cell data only matters for fetching
-satellite basemap tiles, which the app will cache offline for pre-planned sites.
+**Current approach: the Pi runs its own hotspot** (Pi address `10.42.0.1`), with no
+external antenna. The laptop joins it and the two talk directly. The laptop has no
+internet meanwhile, which only matters for satellite basemap tiles.
 
 Expect a good link on the ground and near takeoff, with dropouts out over the grid.
 
@@ -44,8 +43,7 @@ Expect a good link on the ground and near takeoff, with dropouts out over the gr
 opportunistically, backfill gaps on reconnect. The live map goes live-then-catches-up
 rather than failing. This is the right design regardless of radio quality.
 
-**Test before the first field day:** some hotspots enable AP client isolation, which
-blocks laptop↔Pi traffic entirely. Join both to the hotspot at home and ping the Pi.
+**Test before the first field day:** join the hotspot at home and ping `10.42.0.1`.
 
 **Upgrade path:** a USB WiFi adapter with an external antenna mounted clear of the
 carbon, if live-map coverage over the full grid turns out to matter.
@@ -158,8 +156,7 @@ unlocked to 10 channels via a firmware modification — worth doing before setup
 
 **Planned wiring and configuration:**
 
-- **Protocol:** iBus from the FS-iA6B into the Kakute H7's **RX6** pad
-- **ArduPilot serial config:** `SERIAL6_PROTOCOL=23` (RCIN), `SERIAL6_BAUD=115`
+- **Port:** the receiver is on `SERIAL2` of the Matek H7A3-SLIM, `SERIAL2_PROTOCOL=23` (RCIN)
 - **Mode switch:** `FLTMODE_CH=5` (SwA or SwC, three-position)
   - Position 1: **AUTO** — autonomous mission
   - Position 2: **LOITER** — GPS hold / hover
@@ -178,41 +175,33 @@ Confirm against the printing on the physical unit. Also verify under load: the P
 draws up to ~3 A peak and browns out ungracefully. A mid-flight Pi reset costs the
 imagery for that flight.
 
-### 7. ArduPilot flash target — likely resolved
+### 7. Flight controller wiring and settings
 
-Holybro sells a "Kakute H7 v1.5 Stack", confirming **v1.5 is a revision of the
-full-size Kakute H7 V1 family** — not the Mini. So:
+The board is a Matek H7A3-SLIM running ArduCopter 4.7.3. It replaced a Holybro Kakute H7
+whose USB connector had come off. USB works on this one, so Mission Planner can connect
+directly.
 
-- ArduPilot target: **`KakuteH7`**
-- Blackbox/logging storage: **microSD card slot**
-
-Version differences across the family:
-
-| Board | Logging storage |
+| Item | Value |
 |---|---|
-| Kakute H7 **V1.x** (incl. v1.5) | MicroSD card slot |
-| Kakute H7 **V2.x** | Onboard 128 MB flash |
-| Kakute H7 **Mini** | Onboard 128 Mbit flash |
+| Pi link | `SERIAL4` (UART4), MAVLink2, 921600 baud. This UART has no DMA |
+| Pi wiring | FC TX4 to Pi pin 10, FC RX4 to pin 8, GND to pin 9 |
+| Pi power | Separate 5 V regulator on pins 4 and 6 |
+| GPS | `SERIAL3` |
+| RC receiver | `SERIAL2` |
+| Motor outputs | `SERVO1..4_FUNCTION` = 36, 33, 34, 35. **Do not change** |
+| Motor direction | `SERVO_BLH_RVMASK` = 5. **Do not change** |
+| Board mounting | `AHRS_ORIENTATION` = Yaw180. **Do not change** |
 
-**Confirmed:** full-size H7 v1.5 from silkscreen. Target `KakuteH7`. ArduPilot Copter
-4.7.0 flashed via STM32CubeProgrammer in DFU mode (USB-C port is physically dead —
-connector detached from board).
+### 8. Sharing the flight controller link
 
-### 8. USB port is dead — all FC access via Pi bridge
-
-The Kakute's USB-C connector is physically detached. The USB peripheral on the STM32
-chip is fine, but there is no connector. DFU flash was the one-time use case; all
-subsequent FC access (Mission Planner setup, calibration, parameter changes, companion
-service) goes through the Pi's serial bridge:
+The companion service opens the Pi's serial port itself:
 
 ```
-Kakute H7 UART ──serial──▶ Pi /dev/serial0 ──mavlink-router──▶ TCP :5760 + UDP :14550
-                                                                  │           │
-                                                    companion service    Mission Planner
-                                                    (drone-gcs)         (any host on WiFi)
+Matek SERIAL4 ──serial──▶ Pi /dev/serial0 ──▶ companion service (drone-gcs)
 ```
 
-Configuration: `deploy/mavlink-router.conf` and `deploy/mavlink-router.service`.
+Only one program can hold the port. To use Mission Planner over WiFi at the same time,
+add `mavlink-router` once the direct link works. See `deploy/mavlink-router.conf`.
 
 ---
 
@@ -225,7 +214,7 @@ Configuration: `deploy/mavlink-router.conf` and `deploy/mavlink-router.service`.
 | Nadir camera mount | ✅ 3D printed |
 | Vibration damping | ✅ FC soft-mount grommets + TPU prints |
 | Spare batteries | ❌ None. Acceptable for sites under ~20 acres — see Finding 4 |
-| USB WiFi adapter | ❌ None. Using a phone hotspot instead — see Finding 1 |
+| USB WiFi adapter | ❌ None. Using the Pi's own hotspot — see Finding 1 |
 
 **Free upgrade available:** since the camera mount is 3D printed, printing a second
 mount angled 15–30° costs nothing but filament and would substantially improve 3D

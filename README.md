@@ -8,7 +8,7 @@ Built to replace an SSH-and-shell-scripts workflow, and to fly missions that the
 flight controller owns end to end — so losing the radio link costs the live map, not
 the aircraft.
 
-**Hardware:** Holybro Kakute H7 (ArduPilot Copter 4.7.0) · Raspberry Pi 4B companion
+**Hardware:** Matek H7A3-SLIM (ArduCopter 4.7.3) · Raspberry Pi 4B companion
 computer · Pi Camera Module 3 · Holybro M10 GPS · FlySky FS-i6X RC · 6S / 7-inch
 platform
 
@@ -40,8 +40,6 @@ offloaded, reconstructed, and viewed as an orthomosaic and 3D model.
 | Results — measurement tools, flight replay, PDF export | ✅ Working |
 | Flight-log diagnostics — vibration, compass, EKF | ✅ Working |
 | Real aircraft | ⬜ Awaiting hardware |
-
-370 tests passing.
 
 **The one piece never executed** is the Raspberry Pi camera driver, which cannot run
 off a Pi. See [PLAN.md](PLAN.md) for what else moves from simulator to aircraft, and
@@ -75,8 +73,8 @@ ground choose an altitude that clears the highest point.
 
 ### Fly
 
-Connect to the companion Pi (auto-discovered via mDNS or manual URL). Pre-flight
-checks gate the launch. Upload the mission with readback verification. Monitor the
+Connect to the companion Pi: join its hotspot and it is found by itself, or type its
+address. Pre-flight checks gate the launch. Upload the mission with readback verification. Monitor the
 flight live on a 2D map with telemetry: altitude, speed, battery gauge, GPS, wind,
 photo count.
 
@@ -176,6 +174,30 @@ py -3.14 -m venv .venv
 Opens at http://127.0.0.1:8000 — draw a survey, watch the plan update as you move a
 slider, connect to the aircraft, run the checklist, and upload.
 
+## Install on the Raspberry Pi
+
+Needs Raspberry Pi OS Bookworm (64-bit) and, for the install only, an internet
+connection. If the Pi's WiFi is its own hotspot, plug in an Ethernet cable.
+
+On the laptop, pack the committed code and copy it over, using the Pi's own username:
+
+```
+git archive --prefix=drone-gcs/ -o drone-gcs.tar HEAD    # committed files only
+scp drone-gcs.tar USERNAME@10.42.0.1:
+```
+
+On the Pi:
+
+```
+tar xf drone-gcs.tar
+bash drone-gcs/deploy/install-pi.sh
+cd drone-gcs && .venv/bin/python -m gcs.companion      # try it by hand, then Ctrl+C
+bash deploy/install-pi.sh --service                    # then start it at every boot
+```
+
+Settings such as the serial speed are in `/etc/drone-companion.env` on the Pi. Sharing the
+link with Mission Planner is optional; see `deploy/mavlink-router.conf`.
+
 ## Try it without hardware
 
 Planning and endurance, no simulator needed:
@@ -218,7 +240,7 @@ gcs/coverage.py      coverage-gap detection
 gcs/offload.py       resumable photo transfer + companion client
 deploy/              systemd unit for the Pi
 tools/               command-line utilities and simulator drivers
-tests/               370 tests
+tests/               tests
 ```
 
 Flight imagery and photogrammetry outputs live outside the repository — they run to

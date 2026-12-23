@@ -17,3 +17,6 @@ flights/
 .vscode/
 .idea/
 *.log
+
+# Packed code for copying to the Raspberry Pi (README)
+/drone-gcs.tar

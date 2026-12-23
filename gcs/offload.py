@@ -21,10 +21,20 @@ from pathlib import Path
 #: Hostnames worth trying before asking the user for an address. The Pi is
 #: normally reachable by mDNS name; a fixed IP is the fallback in the field.
 DEFAULT_CANDIDATES = (
+    "http://10.42.0.1:8001",  # the Pi on its own hotspot
     "http://raspberrypi.local:8001",
     "http://drone.local:8001",
     "http://192.168.4.1:8001",
 )
+
+
+def _reason(error: urllib.error.HTTPError) -> str | None:
+    """The explanation the Pi sent with a refusal, if it sent one."""
+    try:
+        detail = json.loads(error.read().decode())["detail"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return detail if isinstance(detail, str) else None
 
 
 class CompanionError(RuntimeError):
@@ -404,5 +414,9 @@ class CompanionClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 return json.loads(response.read().decode())
+        except urllib.error.HTTPError as error:
+            raise CompanionError(
+                _reason(error) or f"{request.full_url}: {error}"
+            ) from error
         except (urllib.error.URLError, socket.timeout, OSError, ValueError) as error:
             raise CompanionError(f"{request.full_url}: {error}") from error
