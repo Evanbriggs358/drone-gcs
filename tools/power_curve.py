@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 
+import _path  # noqa: F401
+
 from gcs.planning import PI_CAMERA_MODULE_3 as CAM
 from gcs.planning.power import CNHL_5000_6S, DEADCAT_7IN, Battery
 

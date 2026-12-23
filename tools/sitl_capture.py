@@ -17,6 +17,8 @@ import argparse
 import time
 from pathlib import Path
 
+import _path  # noqa: F401
+
 from pymavlink import mavutil
 
 from gcs.companion.camera import FakeCamera

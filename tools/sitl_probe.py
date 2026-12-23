@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import time
 
+import _path  # noqa: F401
+
 from pymavlink import mavutil
 
 from gcs.link.preflight import run_preflight

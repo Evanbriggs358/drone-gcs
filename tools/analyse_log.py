@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import time
 
+import _path  # noqa: F401
+
 from gcs.diagnostics import analyse_log
 
 MARK = {"ok": "ok  ", "warning": "WARN", "problem": "FAIL", "unknown": "  ? "}

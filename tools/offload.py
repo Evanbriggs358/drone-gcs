@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import sys
 
+import _path  # noqa: F401
+
 from gcs.offload import CompanionClient, CompanionError, PhotoTransfer
 
 

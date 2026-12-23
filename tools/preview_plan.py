@@ -7,6 +7,8 @@ A quick way to sanity-check the planner's numbers without a UI:
 
 from __future__ import annotations
 
+import _path  # noqa: F401
+
 from gcs.planning import PI_CAMERA_MODULE_3 as CAM
 from gcs.planning import Pattern, SurveyParams, plan_survey
 from gcs.planning.geo import LocalFrame

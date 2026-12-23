@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import _path  # noqa: F401
+
 from gcs.coverage import analyse_coverage, footprints_from_manifest, footprints_from_photos
 from gcs.planning import CAMERAS
 from gcs.planning import PI_CAMERA_MODULE_3 as DEFAULT_CAMERA

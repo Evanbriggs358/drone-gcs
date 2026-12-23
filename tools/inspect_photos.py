@@ -13,6 +13,8 @@ import argparse
 import statistics
 from pathlib import Path
 
+import _path  # noqa: F401
+
 from gcs.companion.geotag import read_geotag, validate_photos
 from gcs.planning.geo import haversine_m
 
