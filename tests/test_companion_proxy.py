@@ -51,7 +51,8 @@ class FakeClient(CompanionClient):
             raise CompanionError("status failed")
         return self.status_data
 
-    def preflight(self, mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
+    def preflight(self, plan=None, estimated_photos: int = 0) -> dict:
+        self.preflight_plan = plan
         if not self.healthy:
             raise CompanionError("preflight failed")
         return self.preflight_data
@@ -223,9 +224,13 @@ class TestStatus:
 # ---- /api/companion/preflight ----------------------------------------------
 
 
+PLAN = {"waypoints": [[47.6, -122.3], [47.601, -122.3]], "altitude_m": 40,
+        "trigger_distance_m": 12, "ground_speed_ms": 6.5, "home": [47.6, -122.3]}
+
+
 class TestPreflight:
     def test_preflight_not_connected_returns_503(self):
-        r = client.get("/api/companion/preflight?mission_waypoints=10&estimated_photos=50")
+        r = client.post("/api/companion/preflight", json={"plan": PLAN, "estimated_photos": 50})
         assert r.status_code == 503
 
     def test_preflight_connected(self, monkeypatch):
@@ -233,11 +238,13 @@ class TestPreflight:
         mgr = _make_manager(fake)
         monkeypatch.setattr(_server_mod, "_manager", mgr)
 
-        r = client.get("/api/companion/preflight?mission_waypoints=10&estimated_photos=50")
+        r = client.post("/api/companion/preflight", json={"plan": PLAN, "estimated_photos": 50})
         assert r.status_code == 200
         body = r.json()
         assert body["disk_free_mb"] == 12000
         assert body["camera_ok"] is True
+        assert fake.preflight_plan["ground_speed_ms"] == 6.5
+        assert len(fake.preflight_plan["waypoints"]) == 2
 
     def test_preflight_companion_error_returns_502(self, monkeypatch):
         fake = FakeClient()
@@ -245,7 +252,7 @@ class TestPreflight:
         mgr = _make_manager(fake)
         monkeypatch.setattr(_server_mod, "_manager", mgr)
 
-        r = client.get("/api/companion/preflight?mission_waypoints=5&estimated_photos=20")
+        r = client.post("/api/companion/preflight", json={"plan": PLAN, "estimated_photos": 20})
         assert r.status_code == 502
 
 

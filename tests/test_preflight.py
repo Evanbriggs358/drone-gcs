@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from gcs.link.preflight import PreflightLimits, Severity, run_preflight
+from gcs.link.preflight import SETTINGS, PreflightLimits, Severity, run_preflight
 from gcs.link.state import GpsFix, VehicleState
 
 
@@ -34,6 +34,13 @@ def healthy_state() -> VehicleState:
     )
 
 
+GOOD_SETTINGS = {
+    "CAM1_TYPE": 1, "SERVO9_FUNCTION": 10, "AUTO_OPTIONS": 2, "CAM_AUTO_ONLY": 1,
+    "FENCE_ENABLE": 1,
+    "RTL_ALT_M": 30, "FENCE_ALT_MAX": 70, "WP_ACC": 2.5, "WP_RADIUS_M": 2,
+}
+
+
 def report(state=None, **kwargs):
     defaults = dict(
         mission_waypoint_count=20,
@@ -41,7 +48,7 @@ def report(state=None, **kwargs):
         camera_ready=True,
         free_disk_gb=64.0,
         estimated_photos=200,
-        cam_auto_only=1.0,
+        settings=GOOD_SETTINGS,
     )
     return run_preflight(state or healthy_state(), **{**defaults, **kwargs})
 
@@ -211,18 +218,66 @@ class TestLimits:
         state.satellites = 8
         strict = PreflightLimits(min_satellites=12)
         lenient = PreflightLimits(min_satellites=6)
-        assert not run_preflight(state, mission_waypoint_count=1, limits=strict).ready_to_arm
-        assert run_preflight(state, mission_waypoint_count=1, limits=lenient).ready_to_arm
+        assert not report(state, limits=strict).ready_to_arm
+        assert report(state, limits=lenient).ready_to_arm
 
 
-class TestPhotosOnlyInAuto:
-    def test_one_passes(self):
-        assert find(report(cam_auto_only=1.0), "Photos only in AUTO").passed
+class TestSettings:
+    def change(self, **values):
+        return report(settings={**GOOD_SETTINGS, **values})
 
-    @pytest.mark.parametrize("value, words", [(0.0, "is 0, want 1"), (None, "could not be read")])
-    def test_anything_else_warns_without_blocking(self, value, words):
-        rep = report(cam_auto_only=value)
-        check = find(rep, "Photos only in AUTO")
-        assert not check.passed and words in check.detail
-        assert check.severity is Severity.WARNING
-        assert rep.ready_to_arm
+    def test_the_wanted_values_pass_without_warnings(self):
+        assert set(GOOD_SETTINGS) == set(SETTINGS)
+        assert report().warnings == []
+
+    @pytest.mark.parametrize("name, value, label", [
+        ("SERVO9_FUNCTION", 0, "Camera trigger output"),
+        ("AUTO_OPTIONS", 1, "Automatic takeoff"),
+        ("CAM_AUTO_ONLY", 0, "Photos only in AUTO"),
+        ("RTL_ALT_M", 0, "Return height"),
+        ("FENCE_ENABLE", 0, "Geofence"),
+        ("RTL_ALT_M", 80, "Return height"),  # above the fence ceiling
+        ("WP_ACC", 1, "Turning: acceleration"),
+        ("WP_RADIUS_M", 5, "Turning: waypoint radius"),
+    ])
+    def test_a_wrong_or_unread_value_warns_and_names_it(self, name, value, label):
+        for reading, words in ((value, f"{name} is {value}"), (None, "could not be read")):
+            rep = self.change(**{name: reading})
+            check = find(rep, label)
+            assert not check.passed and words in check.detail and name in check.detail
+            assert check.severity is Severity.WARNING and rep.ready_to_arm
+
+    @pytest.mark.parametrize("value", [0, None])
+    def test_no_camera_type_blocks_because_no_photo_would_be_taken(self, value):
+        assert not self.change(CAM1_TYPE=value).ready_to_arm
+
+    def test_a_tool_that_does_not_read_settings_is_not_blocked_by_them(self):
+        """tools/sitl_capture.py waits for this to pass before it flies the simulator."""
+        assert report(settings=None).ready_to_arm
+        assert not report(settings={}).ready_to_arm
+
+    def test_other_auto_options_do_not_matter(self):
+        assert find(self.change(AUTO_OPTIONS=130), "Automatic takeoff").passed
+
+    def test_return_height_is_shown_for_the_pilot_to_judge(self):
+        assert "30 m" in find(report(), "Return height").detail
+
+
+def test_a_mission_problem_blocks_and_is_explained():
+    rep = report(mission_problem="not this survey")
+    assert not rep.ready_to_arm
+    assert find(rep, "Mission").detail == "not this survey"
+
+
+def test_a_dark_test_photo_warns_only():
+    rep = report(camera_warning="almost black")
+    assert rep.ready_to_arm and [c.detail for c in rep.warnings] == ["almost black"]
+
+
+@pytest.mark.parametrize("bit, name", [(28, "pre-arm"), (16, "Radio receiver"), (2, "Compass")])
+def test_an_unhealthy_sensor_is_named_as_mavlink_defines_it(bit, name):
+    state = healthy_state()
+    state.sensors_enabled |= 1 << bit
+    state.sensors_healthy &= ~(1 << bit)
+    check = find(report(state), "Sensor health")
+    assert not check.passed and name in check.detail

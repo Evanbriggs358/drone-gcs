@@ -69,8 +69,23 @@ MAX_LOST_TRIGGERS = 1000
 #: ArduCopter's default, so uploading a slow survey does not change the return.
 RETURN_SPEED_MS = 10.0
 
+#: How long to wait for the first heartbeat on a new connection.
+FIRST_HEARTBEAT_S = 10.0
+#: Requests in flight at once. More would risk overrunning the flight controller's
+#: serial port, which has no DMA.
+REQUEST_WINDOW = 4
+
 #: Reconnect if the aircraft says nothing for this long. Heartbeats come at 1 Hz.
 SILENT_LINK_S = 10.0
+
+
+def _from_autopilot(heartbeat) -> bool:
+    from pymavlink import mavutil
+
+    return (
+        heartbeat.get_srcComponent() == AUTOPILOT
+        and heartbeat.type != mavutil.mavlink.MAV_TYPE_GCS
+    )
 
 
 def _raise_link_closed() -> None:
@@ -121,6 +136,9 @@ class CaptureWorker:
         self._last_heard = 0.0
         #: Parameter values the flight controller has reported.
         self._params: dict[str, float] = {}
+        #: The mission as reported: "count", and then each item by number.
+        self._mission_replies: dict = {}
+        self._query_lock = threading.Lock()
         self.terrain = SrtmTileCache()
         self.telemetry = TelemetryRequester()
 
@@ -325,7 +343,7 @@ class CaptureWorker:
             try:
                 self._link = self._connect()
                 self.telemetry.reset()
-                self._link.wait_heartbeat(timeout=10)
+                self._wait_for_autopilot(self._link)
                 self.link_status.connected = True
                 self.link_status.error = None
                 self._pump()
@@ -334,6 +352,23 @@ class CaptureWorker:
                 # A serial cable does not usually fail, but if it does the
                 # service must recover on its own; nobody can SSH in mid-flight.
                 self._stop.wait(3.0)
+
+    def _wait_for_autopilot(self, link) -> None:
+        """Return once the flight controller itself has been heard, or raise.
+
+        pymavlink reports a timeout by returning None, and it also accepts
+        heartbeats from gimbals and other ground stations.
+        """
+        deadline = time.monotonic() + FIRST_HEARTBEAT_S
+        while (left := deadline - time.monotonic()) > 0 and not self._stop.is_set():
+            msg = link.wait_heartbeat(timeout=min(left, 1.0))
+            if msg is not None and _from_autopilot(msg):
+                # Otherwise a ground station heard first could be the target.
+                link.target_system = msg.get_srcSystem()
+                return
+        raise TimeoutError(
+            f"no heartbeat from the flight controller in {FIRST_HEARTBEAT_S:.0f} s"
+        )
 
     def _drop_link(self, reason: str) -> None:
         """Close the link so the next attempt gets the port to itself."""
@@ -371,22 +406,78 @@ class CaptureWorker:
         The capture loop picks up the answer, so no camera trigger is missed
         while waiting. None if there is no link or no answer.
         """
-        self._params.pop(name, None)
-        deadline = time.monotonic() + timeout_s
-        ask_at = 0.0
-        while time.monotonic() < deadline:
-            if time.monotonic() >= ask_at:
+        return self.read_params([name], timeout_s)[name]
+
+    def read_params(self, names, timeout_s: float = 3.0) -> dict[str, float | None]:
+        """Read several parameters at once. None for any that are not answered."""
+        with self._query_lock:
+            for name in names:
+                self._params.pop(name, None)
+            self._ask(
+                names, self._params, timeout_s,
+                lambda link, name: link.mav.param_request_read_send(
+                    link.target_system, AUTOPILOT, name.encode(), -1
+                ),
+            )
+            return {name: self._params.get(name) for name in names}
+
+    def read_mission(self, stall_s: float = 3.0, limit_s: float = 40.0) -> list | None:
+        """The mission stored on the flight controller, or None if it cannot be read.
+
+        Like read_param, this leaves the capture loop running, so heartbeats and
+        camera triggers are still handled during a long mission.
+        """
+        from pymavlink import mavutil
+
+        from ..link.mission import item_from_message
+
+        kind = mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+        with self._query_lock:
+            self._mission_replies = replies = {}
+            deadline = time.monotonic() + limit_s
+            self._ask(
+                ["count"], replies, stall_s,
+                lambda link, _: link.mav.mission_request_list_send(
+                    link.target_system, AUTOPILOT, kind
+                ),
+            )
+            if "count" not in replies:
+                return None
+            wanted = range(replies["count"].count)
+            self._ask(
+                wanted, replies, stall_s,
+                lambda link, seq: link.mav.mission_request_int_send(
+                    link.target_system, AUTOPILOT, seq, kind
+                ),
+                deadline,
+            )
+            if any(seq not in replies for seq in wanted):
+                return None
+            return [item_from_message(replies[seq]) for seq in wanted]
+
+    def _ask(self, keys, replies, stall_s, send, deadline=float("inf")) -> None:
+        """Request each key, repeating any that go missing, until all are answered.
+
+        Stops early if nothing new arrives for ``stall_s``.
+        """
+        pending, asked = list(keys), {}
+        progress = time.monotonic()
+        while pending:
+            now = time.monotonic()
+            if now > deadline or now - progress > stall_s:
+                return
+            due = [k for k in pending[:REQUEST_WINDOW] if now - asked.get(k, -9.0) >= 1.0]
+            if due:
                 with self._io_lock:
                     if self._link is None or not self.link_status.connected:
-                        return None
-                    self._link.mav.param_request_read_send(
-                        self._link.target_system, AUTOPILOT, name.encode(), -1
-                    )
-                ask_at = time.monotonic() + 1.0
-            if name in self._params:
-                return self._params[name]
-            time.sleep(0.02)
-        return None
+                        return
+                    for key in due:
+                        send(self._link, key)
+                        asked[key] = now
+            time.sleep(0.01)
+            left = [key for key in pending if key not in replies]
+            if len(left) < len(pending):
+                pending, progress = left, time.monotonic()
 
     def _pump(self) -> None:
         self._last_heard = time.monotonic()
@@ -405,13 +496,23 @@ class CaptureWorker:
                     continue
 
                 self.link_status.messages_received += 1
-                self._last_heard = time.monotonic()
-                self.link_status.last_message_s = self._last_heard
+                from_autopilot = msg.get_srcComponent() == AUTOPILOT
+                if from_autopilot:
+                    # A gimbal that is still talking does not make the link good.
+                    self._last_heard = time.monotonic()
+                    self.link_status.last_message_s = self._last_heard
                 self.telemetry.note(msg)
-                apply_message(self.vehicle, msg)
+                kind = msg.get_type()
+                if from_autopilot or kind != "HEARTBEAT":
+                    apply_message(self.vehicle, msg)
 
-                if msg.get_type() == "PARAM_VALUE" and msg.get_srcComponent() == AUTOPILOT:
-                    self._params[msg.param_id.strip("\x00")] = msg.param_value
+                if from_autopilot:
+                    if kind == "PARAM_VALUE":
+                        self._params[msg.param_id.strip("\x00")] = msg.param_value
+                    elif kind == "MISSION_COUNT" and msg.mission_type == 0:
+                        self._mission_replies["count"] = msg
+                    elif kind == "MISSION_ITEM_INT" and msg.mission_type == 0:
+                        self._mission_replies[msg.seq] = msg
 
                 if msg.get_type() == "TERRAIN_REQUEST":
                     handle_terrain_request(msg, self.terrain, self._link)
@@ -527,6 +628,12 @@ class MissionRequest(BaseModel):
     fence: bool = True
     #: Altitude ceiling. Defaults to the survey altitude plus headroom.
     fence_max_altitude_m: float | None = None
+
+
+class PreflightRequest(BaseModel):
+    #: The survey open on the ground station, to compare with what the aircraft holds.
+    plan: MissionRequest | None = None
+    estimated_photos: int = 0
 
 
 def _simulated_reasons() -> list[str]:
@@ -658,23 +765,86 @@ def stop_session() -> dict:
     }
 
 
-@app.get("/preflight")
-def preflight(mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
+def _test_camera() -> tuple[bool, str, str | None]:
+    """Take a real photo. Returns whether it worked, what to say, and any warning."""
+    if worker.vehicle.armed:
+        return False, "Not tested: the aircraft is armed, so the camera is kept for photos", None
+    camera = worker.guard.status()
+    if worker.camera is None or not camera["ok"]:
+        return False, camera["problem"] or "Camera not detected", None
+    try:
+        detail, warning = worker.guard.test_photo(PHOTO_ROOT)
+    except CameraBusy:
+        return False, "The camera is busy. Check again in a moment", None
+    except Exception as error:  # noqa: BLE001 — reported, whatever it was
+        return False, f"Test photo failed: {error}", None
+
+    if type(worker.camera).__name__ == "FakeCamera":
+        # Asked of the aircraft, not guessed from the address: a real one behind a
+        # MAVLink router looks local. Only a simulator has this parameter.
+        if worker.read_param("SIM_SPEEDUP") is None:
+            return False, ("Simulated camera. It takes no real photos, and the flight "
+                           "controller did not say it is a simulator"), None
+        detail += ", from a simulated camera"
+    return True, detail, warning
+
+
+def _check_stored_mission(plan: MissionRequest | None) -> tuple[int, str | None]:
+    """Compare the mission on the aircraft with the survey. Reads only.
+
+    Returns its waypoint count, and what is wrong with it if anything is.
+    """
+    from ..link.mission import CMD_WAYPOINT, diff_missions
+
+    if plan is None and worker.survey_plan:
+        try:
+            plan = MissionRequest(**worker.survey_plan)
+        except ValueError:
+            plan = None
+    stored = worker.read_mission()
+    if stored is None:
+        return 0, "The mission on the aircraft could not be read"
+    count = sum(item.command == CMD_WAYPOINT for item in stored if item.seq > 0)
+    if len(stored) <= 1:
+        return 0, "No mission on the aircraft. Upload the survey, then check again"
+    if plan is None or "ground_speed_ms" not in plan.model_fields_set:
+        return count, ("There is a mission on the aircraft, but no survey to compare it "
+                       "with. Plan and upload one, then check again")
+    try:
+        wanted = _build_items(plan)
+    except ValueError as error:
+        return count, f"This plan could not be made into a mission: {error}"
+    problems = diff_missions(wanted, stored)
+    if problems:
+        more = f", and {len(problems) - 1} more" if len(problems) > 1 else ""
+        return count, ("The mission on the aircraft is not this survey. Upload it, then "
+                       f"check again ({problems[0]}{more})")
+    return count, None
+
+
+@app.post("/preflight")
+def preflight(request: PreflightRequest) -> dict:
     """Run the launch gate against live vehicle state and the Pi's own health."""
-    from ..link.preflight import run_preflight
+    from ..link.preflight import SETTINGS, run_preflight
 
     usage = shutil.disk_usage(PHOTO_ROOT if PHOTO_ROOT.exists() else Path.home())
-    camera = worker.guard.status()
-    camera_ok = worker.camera is not None and camera["ok"]
+    camera_ok, camera_detail, camera_warning = _test_camera()
+    settings, waypoints, mission_problem = {}, 0, "The mission could not be read"
     try:
-        cam_auto_only = worker.read_param("CAM_AUTO_ONLY")
+        if worker.vehicle.armed:
+            # Already a failure, and in flight the link is needed for other things.
+            settings, mission_problem = None, "Not checked: the aircraft is armed"
+        else:
+            settings = worker.read_params(SETTINGS)
+            waypoints, mission_problem = _check_stored_mission(request.plan)
     except Exception:  # noqa: BLE001 — a failing link must not hide the other checks
-        log.exception("could not read CAM_AUTO_ONLY")
-        cam_auto_only = None
+        log.exception("could not read from the flight controller")
 
     report = run_preflight(
         worker.vehicle,
-        mission_waypoint_count=mission_waypoints,
+        mission_waypoint_count=waypoints,
+        mission_problem=mission_problem,
+        mission_matches="this plan" if request.plan else "the last survey uploaded",
         companion_ready=worker.link_status.connected,
         companion_detail=(
             "Flight controller link up"
@@ -682,10 +852,11 @@ def preflight(mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
             else f"No link to the flight controller: {worker.link_status.error or 'not connected'}"
         ),
         camera_ready=camera_ok,
-        camera_detail=camera["problem"] or f"{type(worker.camera).__name__} ready",
+        camera_detail=camera_detail,
+        camera_warning=camera_warning,
         free_disk_gb=usage.free / 1024**3,
-        estimated_photos=estimated_photos,
-        cam_auto_only=cam_auto_only,
+        estimated_photos=request.estimated_photos,
+        settings=settings,
     )
 
     reasons = _simulated_reasons()
@@ -714,31 +885,13 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
     Verified by reading it back; a rejected or mismatched upload raises rather
     than reporting a success the aircraft would not honour.
     """
-    from ..link.mission import build_mission, diff_missions, download_mission, upload_mission
-    from ..planning.grid import SurveyPlan, Waypoint
+    from ..link.mission import diff_missions, download_mission, upload_mission
 
-    waypoints = [
-        Waypoint(lat=lat, lon=lon, alt_m=request.altitude_m)
-        for lat, lon in request.waypoints
-    ]
-    plan = SurveyPlan(
-        waypoints=waypoints,
-        photo_points=[],
-        line_count=len(waypoints) // 2,
-        path_length_m=0.0,
-        duration_s=0.0,
-        area_m2=0.0,
-        gsd_cm_per_px=0.0,
-        photo_spacing_m=request.trigger_distance_m,
-        line_spacing_m=0.0,
-    )
+    items = _build_items(request)
 
-    items = build_mission(
-        plan,
-        trigger_distance_m=request.trigger_distance_m,
-        home=tuple(request.home) if request.home else None,
-        ground_speed_ms=request.ground_speed_ms,
-    )
+    # Before the mission: if this fails, the new survey must not be left on the
+    # aircraft without its fence.
+    fence = _upload_fence(request) if request.fence else None
 
     try:
         with worker.exclusive_link() as link:
@@ -758,15 +911,41 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
         "trigger_distance_m": request.trigger_distance_m,
         "ground_speed_ms": request.ground_speed_ms,
         "verified": True,
-        "fence": None,
+        "fence": fence,
     }
-
-    if request.fence:
-        result["fence"] = _upload_fence(request)
 
     result["failsafes"] = _set_failsafes(request.ground_speed_ms)
 
     return result
+
+
+def _build_items(request: MissionRequest) -> list:
+    """The mission commands for a survey. Pre-flight compares against these too."""
+    from ..link.mission import build_mission
+    from ..planning.grid import SurveyPlan, Waypoint
+
+    waypoints = [
+        Waypoint(lat=lat, lon=lon, alt_m=request.altitude_m)
+        for lat, lon in request.waypoints
+    ]
+    plan = SurveyPlan(
+        waypoints=waypoints,
+        photo_points=[],
+        line_count=len(waypoints) // 2,
+        path_length_m=0.0,
+        duration_s=0.0,
+        area_m2=0.0,
+        gsd_cm_per_px=0.0,
+        photo_spacing_m=request.trigger_distance_m,
+        line_spacing_m=0.0,
+    )
+
+    return build_mission(
+        plan,
+        trigger_distance_m=request.trigger_distance_m,
+        home=tuple(request.home) if request.home else None,
+        ground_speed_ms=request.ground_speed_ms,
+    )
 
 
 def _plan_file() -> Path:
@@ -782,6 +961,8 @@ def _remember_plan(request: MissionRequest) -> None:
         "waypoints": [list(w) for w in request.waypoints],
         "altitude_m": request.altitude_m,
         "trigger_distance_m": request.trigger_distance_m,
+        "ground_speed_ms": request.ground_speed_ms,
+        "home": list(request.home) if request.home else None,
     }
     try:
         _plan_file().write_text(json.dumps(worker.survey_plan), encoding="utf-8")

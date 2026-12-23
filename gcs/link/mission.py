@@ -188,6 +188,15 @@ def upload_mission(link, items: list[MissionItem], timeout: float = 30.0) -> Non
     raise TimeoutError("Timed out uploading mission")
 
 
+def item_from_message(msg) -> MissionItem:
+    return MissionItem(
+        seq=msg.seq, command=msg.command, frame=msg.frame,
+        x=msg.x, y=msg.y, z=msg.z,
+        param1=msg.param1, param2=msg.param2,
+        param3=msg.param3, param4=msg.param4,
+    )
+
+
 def download_mission(link, timeout: float = 30.0) -> list[MissionItem]:
     """Read the mission currently stored on the flight controller."""
     import time
@@ -211,14 +220,7 @@ def download_mission(link, timeout: float = 30.0) -> list[MissionItem]:
         while time.monotonic() < deadline:
             msg = link.recv_match(type="MISSION_ITEM_INT", blocking=True, timeout=2.0)
             if msg is not None and msg.seq == seq:
-                items.append(
-                    MissionItem(
-                        seq=msg.seq, command=msg.command, frame=msg.frame,
-                        x=msg.x, y=msg.y, z=msg.z,
-                        param1=msg.param1, param2=msg.param2,
-                        param3=msg.param3, param4=msg.param4,
-                    )
-                )
+                items.append(item_from_message(msg))
                 break
         else:
             raise TimeoutError(f"Timed out waiting for mission item {seq}")
@@ -228,6 +230,15 @@ def download_mission(link, timeout: float = 30.0) -> list[MissionItem]:
         mavlink.MAV_MISSION_ACCEPTED, mavlink.MAV_MISSION_TYPE_MISSION,
     )
     return items
+
+
+def _same_frame(item: MissionItem) -> int:
+    """The altitude reference, ignoring the _INT variants, which mean the same."""
+    return {
+        mavlink.MAV_FRAME_GLOBAL_INT: mavlink.MAV_FRAME_GLOBAL,
+        mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT: mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+        mavlink.MAV_FRAME_GLOBAL_TERRAIN_ALT_INT: mavlink.MAV_FRAME_GLOBAL_TERRAIN_ALT,
+    }.get(item.frame, item.frame)
 
 
 def diff_missions(
@@ -265,6 +276,11 @@ def diff_missions(
             )
         if abs(a.z - b.z) > altitude_tolerance_m:
             problems.append(f"Item {a.seq}: altitude sent {a.z:.1f} m, stored {b.z:.1f} m")
+        # The same number means a different height in another frame.
+        if a.command in (CMD_WAYPOINT, CMD_TAKEOFF) and _same_frame(a) != _same_frame(b):
+            problems.append(
+                f"Item {a.seq}: altitude reference sent {a.frame}, stored {b.frame}"
+            )
         if abs(a.param1 - b.param1) > 0.05:
             problems.append(
                 f"Item {a.seq}: param1 sent {a.param1:.2f}, stored {b.param1:.2f}"

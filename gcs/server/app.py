@@ -778,11 +778,19 @@ def companion_preview() -> Response:
         raise HTTPException(502, str(error))
 
 
-@app.get("/api/companion/preflight")
-def companion_preflight(mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
+class PreflightCheck(BaseModel):
+    #: The survey as it would be uploaded, or None if nothing is planned.
+    plan: MissionUpload | None = None
+    estimated_photos: int = 0
+
+
+@app.post("/api/companion/preflight")
+def companion_preflight(request: PreflightCheck) -> dict:
     client = _require_companion()
     try:
-        return client.preflight(mission_waypoints, estimated_photos)
+        return client.preflight(
+            request.plan.model_dump() if request.plan else None, request.estimated_photos
+        )
     except CompanionError as error:
         raise HTTPException(502, str(error))
 

@@ -235,3 +235,13 @@ def test_a_discovered_companion_gets_the_normal_time_limit(monkeypatch):
     monkeypatch.setattr(CompanionClient, "_discover_mdns", classmethod(lambda cls, **k: None))
     monkeypatch.setattr(CompanionClient, "health", lambda self: {})
     assert CompanionClient.discover(("http://stub",)).timeout == CompanionClient("x").timeout
+
+
+def test_preflight_sends_the_plan(monkeypatch):
+    import json
+
+    client, sent = CompanionClient("http://stub"), []
+    monkeypatch.setattr(
+        CompanionClient, "_read_json", lambda self, r: sent.append(json.loads(r.data)) or {})
+    client.preflight({"altitude_m": 40}, 60)
+    assert sent == [{"plan": {"altitude_m": 40}, "estimated_photos": 60}]

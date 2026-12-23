@@ -41,6 +41,25 @@ class CameraBusy(RuntimeError):
     """The camera is taking a photo."""
 
 
+def check_photo(path: str | Path) -> str | None:
+    """Raise if a photo is unusable. Returns a warning if it only looks wrong."""
+    from PIL import Image, ImageStat
+
+    try:
+        with Image.open(path) as image:
+            size = image.size
+            image.draft("L", (size[0] // 8, size[1] // 8))  # quicker, still reads it all
+            grey = image.convert("L")
+    except Exception as error:
+        raise RuntimeError(f"the test photo could not be read: {error}") from error
+    mean, spread = ImageStat.Stat(grey).mean[0], ImageStat.Stat(grey).stddev[0]
+    if mean < 10 or mean > 245 or spread < 3:
+        look = "black" if mean < 10 else "white" if mean > 245 else "blank"
+        return (f"The test photo is almost completely {look}. Check the lens cap and look "
+                "at the camera preview. Indoors it may just be too dark")
+    return None
+
+
 class GuardedCamera:
     """Wraps a camera with a time limit and automatic restarts.
 
@@ -103,6 +122,28 @@ class GuardedCamera:
                 self._restart(f"{self._failures} photos in a row failed: {error}")
             raise
         self._failures = 0
+
+    def test_photo(self, folder: Path) -> tuple[str, str | None]:
+        """Take a photo the way a survey does, check it and delete it.
+
+        Returns what was found and any warning. Raises if there is no usable photo.
+        """
+        # A plain file beside the flight folders, so it proves that storage works
+        # and is never mistaken for a flight.
+        path = Path(folder) / f"preflight_test_{time.monotonic_ns()}.jpg"
+        for old in Path(folder).glob("preflight_test_*.jpg"):
+            try:  # left by a photo that finished after its time limit
+                if time.time() - old.stat().st_mtime > 60:
+                    old.unlink()
+            except OSError:
+                pass
+        try:
+            self.capture(path, start_within_s=1.0)
+            kilobytes = path.stat().st_size / 1024
+            warning = check_photo(path)
+            return f"Test photo taken and checked ({kilobytes:.0f} KB)", warning
+        finally:
+            path.unlink(missing_ok=True)
 
     def capture_preview_bytes(self) -> bytes:
         """A preview, only if the camera is free: survey photos come first."""

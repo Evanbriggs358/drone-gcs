@@ -148,3 +148,10 @@ def test_every_setting_written_exists_and_return_height_is_left_alone(upload):
     fc = FlightController()
     assert upload(fc).json()["failsafes"]["unconfirmed"] == []
     assert fc.params["RTL_ALT_M"] == 15.0
+
+
+def test_no_mission_is_left_on_the_aircraft_if_its_fence_fails(upload):
+    fc = FlightController()
+    tiny = [[47.6, -122.3], [47.6001, -122.3], [47.6001, -122.3001]]
+    assert upload(fc, fence=True, boundary=tiny).status_code == 422
+    assert fc.mission == {}

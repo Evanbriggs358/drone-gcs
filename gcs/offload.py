@@ -194,11 +194,15 @@ class CompanionClient:
         request = urllib.request.Request(f"{self.base_url}/session/stop", method="POST")
         return self._read_json(request)
 
-    def preflight(self, mission_waypoints: int = 0, estimated_photos: int = 0) -> dict:
-        return self._get_json(
-            f"/preflight?mission_waypoints={mission_waypoints}"
-            f"&estimated_photos={estimated_photos}"
+    def preflight(self, plan: dict | None = None, estimated_photos: int = 0) -> dict:
+        request = urllib.request.Request(
+            f"{self.base_url}/preflight",
+            data=json.dumps({"plan": plan, "estimated_photos": estimated_photos}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
         )
+        # Reading a long mission back over the serial link takes a while.
+        return CompanionClient(self.base_url, timeout=60.0)._read_json(request)
 
     def upload_mission(
         self,

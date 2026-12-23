@@ -431,21 +431,39 @@
 
   el("btn-preflight").addEventListener("click", runPreflight);
 
+  // One description of the survey, so the check compares with what is uploaded.
+  function missionBody(plan) {
+    return plan && {
+      waypoints: plan.waypoints,
+      altitude_m: Number(document.getElementById("in-altitude").value),
+      trigger_distance_m: plan.stats.photo_spacing_m,
+      ground_speed_ms: Number(document.getElementById("in-speed").value),
+      home: plan.waypoints[0],
+      boundary: window.planner.state.vertices,
+    };
+  }
+
+  let latestCheck = 0;
+
   async function runPreflight() {
+    const thisCheck = ++latestCheck;
     const plan = window.planner.lastPlan;
-    const waypoints = plan ? plan.waypoints.length : 0;
     const photos = plan ? plan.stats.photo_count : 0;
     const panel = el("preflight");
     panel.innerHTML = '<p class="muted">Checking…</p>';
 
     let report;
     try {
-      const response = await fetch(
-        `api/companion/preflight?mission_waypoints=${waypoints}&estimated_photos=${photos}`
-      );
+      const response = await fetch("api/companion/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: missionBody(plan), estimated_photos: photos }),
+      });
       report = await response.json();
+      if (thisCheck !== latestCheck) return;  // a newer check has replaced this one
       if (!response.ok) throw new Error(report.detail || "check failed");
     } catch (error) {
+      if (thisCheck !== latestCheck) return;
       panel.innerHTML = `<p class="check bad">${error.message || error}</p>`;
       el("btn-upload").disabled = true;
       return;
@@ -487,14 +505,7 @@
       const response = await fetch("api/companion/mission", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          waypoints: plan.waypoints,
-          altitude_m: Number(document.getElementById("in-altitude").value),
-          trigger_distance_m: plan.stats.photo_spacing_m,
-          ground_speed_ms: Number(document.getElementById("in-speed").value),
-          home: plan.waypoints[0],
-          boundary: window.planner.state.vertices,
-        }),
+        body: JSON.stringify(missionBody(plan)),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "upload failed");
@@ -533,6 +544,7 @@
         window.planner.flyState.missionUploaded = true;
         window.planner.updateSteps();
       }
+      runPreflight();  // the result on screen was from before this upload
     } catch (error) {
       result.innerHTML = `<p class="check bad"><b>Upload failed</b>
         <span>${error.message || error}</span></p>`;
