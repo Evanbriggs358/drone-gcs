@@ -53,7 +53,7 @@ def main() -> None:
     )
     print(f"Trigger every {plan.photo_spacing_m:.1f} m, lines {plan.line_spacing_m:.1f} m apart")
 
-    items = build_mission(plan, home=SITL_HOME)
+    items = build_mission(plan, home=SITL_HOME, ground_speed_ms=params.ground_speed_ms)
     print(f"\nMission: {len(items)} items")
     for item in items[:4]:
         print("  " + item.describe())

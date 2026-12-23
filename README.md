@@ -23,7 +23,6 @@ offloaded, reconstructed, and viewed as an orthomosaic and 3D model.
 | Survey planning — grids, GSD, spacing, endurance, wind | ✅ Working |
 | Auto-heading optimisation for maximum coverage | ✅ Working |
 | Geofence — keep-inside boundary with turn overshoot | ✅ Working |
-| Terrain following — SRTM altitude above ground | ✅ Working |
 | Ground station UI — map, planning, pre-flight, live tracking | ✅ Working |
 | Mission build, upload, and readback verification | ✅ Working |
 | In-flight controls — pause, resume, RTL, land, arm, disarm | ✅ Working |
@@ -71,9 +70,8 @@ spacing, GSD, endurance, and battery margin as you adjust altitude, overlap, spe
 and pattern. Save and reload named sites. Wind speed adjusts endurance and ground
 coverage estimates.
 
-Terrain following uses SRTM elevation data so altitude is measured above the ground
-surface, not above the launch point — essential for hilly terrain where a fixed
-altitude would vary GSD and risk clipping terrain.
+Altitude is measured above the launch point. There is no terrain following, so on hilly
+ground choose an altitude that clears the highest point.
 
 ### Fly
 

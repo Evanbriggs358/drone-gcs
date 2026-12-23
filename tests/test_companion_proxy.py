@@ -64,10 +64,10 @@ class FakeClient(CompanionClient):
         home=None,
         boundary=None,
         ground_speed_ms=8.0,
-        terrain=False,
     ) -> dict:
         if not self.healthy:
             raise CompanionError("upload failed")
+        self.uploaded_speed = ground_speed_ms
         return self.upload_result
 
     def arm(self, force: bool = False) -> dict:
@@ -334,3 +334,10 @@ class TestMission:
         })
         assert r.status_code == 200
         assert r.json()["accepted"] is True
+
+    def test_planned_speed_reaches_the_companion(self, monkeypatch):
+        fake = FakeClient()
+        monkeypatch.setattr(_server_mod, "_manager", _make_manager(fake))
+        r = client.post("/api/companion/mission", json={**MISSION_BODY, "ground_speed_ms": 5.5})
+        assert r.status_code == 200
+        assert fake.uploaded_speed == 5.5

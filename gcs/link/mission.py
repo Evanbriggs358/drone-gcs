@@ -24,13 +24,15 @@ mavlink = mavutil.mavlink
 
 #: Altitudes are relative to the launch point, not to sea level.
 FRAME_RELATIVE = mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
-#: Altitudes are above the terrain surface, using SRTM data on the FC.
-FRAME_TERRAIN = mavlink.MAV_FRAME_GLOBAL_TERRAIN_ALT_INT
 
 CMD_WAYPOINT = mavlink.MAV_CMD_NAV_WAYPOINT
 CMD_TAKEOFF = mavlink.MAV_CMD_NAV_TAKEOFF
 CMD_RTL = mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH
 CMD_CAM_TRIGG_DIST = mavlink.MAV_CMD_DO_SET_CAM_TRIGG_DIST
+CMD_CHANGE_SPEED = mavlink.MAV_CMD_DO_CHANGE_SPEED
+
+#: param1 of CMD_CHANGE_SPEED.
+SPEED_TYPE_GROUND = 1.0
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,8 @@ class MissionItem:
         if self.command == CMD_CAM_TRIGG_DIST:
             detail = f"every {self.param1:.1f} m" if self.param1 else "off"
             return f"{self.seq:3d} {name} ({detail})"
+        if self.command == CMD_CHANGE_SPEED:
+            return f"{self.seq:3d} {name} to {self.param2:.1f} m/s"
         if self.command == CMD_RTL:
             return f"{self.seq:3d} {name}"
         if self.command == CMD_TAKEOFF:
@@ -75,16 +79,17 @@ _COMMAND_NAMES = {
     CMD_TAKEOFF: "TAKEOFF",
     CMD_RTL: "RTL",
     CMD_CAM_TRIGG_DIST: "CAM_TRIGG_DIST",
+    CMD_CHANGE_SPEED: "CHANGE_SPEED",
 }
 
 
 def build_mission(
     plan: SurveyPlan,
     *,
+    ground_speed_ms: float,
     takeoff_alt_m: float | None = None,
     trigger_distance_m: float | None = None,
     home: tuple[float, float] | None = None,
-    terrain: bool = False,
 ) -> list[MissionItem]:
     """Assemble a complete AUTO mission from a survey plan.
 
@@ -93,13 +98,20 @@ def build_mission(
         0  home placeholder      (ArduPilot overwrites seq 0 with actual home)
         1  TAKEOFF               climb to survey altitude
         2  CAM_TRIGG_DIST        start shooting every N metres
-        3+ WAYPOINT ...          the survey grid, two per flight line
+        3  CHANGE_SPEED          fly at the planned speed
+        4+ WAYPOINT ...          the survey grid, two per flight line
         n  CAM_TRIGG_DIST 0      stop shooting
         n+1 RTL                  return and land
 
     ``trigger_distance_m`` defaults to the plan's computed photo spacing, which is
     the entire point of computing it — the old system used a hardcoded 10 m.
+
+    ``ground_speed_ms`` must be the speed the survey was planned at. Without it the
+    aircraft flies at its own WP_SPD, 10 m/s by default, and the room left for
+    turning inside the boundary is wrong.
     """
+    if not ground_speed_ms > 0:
+        raise ValueError(f"ground speed must be above zero, got {ground_speed_ms}")
     if not plan.waypoints:
         raise ValueError("cannot build a mission from a plan with no waypoints")
 
@@ -108,7 +120,6 @@ def build_mission(
         trigger_distance_m if trigger_distance_m is not None else plan.photo_spacing_m
     )
     home_lat, home_lon = home if home else (plan.waypoints[0].lat, plan.waypoints[0].lon)
-    nav_frame = FRAME_TERRAIN if terrain else FRAME_RELATIVE
 
     items: list[MissionItem] = []
 
@@ -119,13 +130,12 @@ def build_mission(
     # on upload, but the protocol requires the entry to exist.
     add(CMD_WAYPOINT, x=int(home_lat * 1e7), y=int(home_lon * 1e7), z=0.0)
 
-    add(CMD_TAKEOFF, x=int(home_lat * 1e7), y=int(home_lon * 1e7), z=altitude,
-        frame=nav_frame)
+    add(CMD_TAKEOFF, x=int(home_lat * 1e7), y=int(home_lon * 1e7), z=altitude)
     add(CMD_CAM_TRIGG_DIST, param1=trigger)
+    add(CMD_CHANGE_SPEED, param1=SPEED_TYPE_GROUND, param2=ground_speed_ms)
 
     for wp in plan.waypoints:
-        add(CMD_WAYPOINT, x=int(wp.lat * 1e7), y=int(wp.lon * 1e7), z=wp.alt_m,
-            frame=nav_frame)
+        add(CMD_WAYPOINT, x=int(wp.lat * 1e7), y=int(wp.lon * 1e7), z=wp.alt_m)
 
     add(CMD_CAM_TRIGG_DIST, param1=0.0)
     add(CMD_RTL)
@@ -258,6 +268,10 @@ def diff_missions(
         if abs(a.param1 - b.param1) > 0.05:
             problems.append(
                 f"Item {a.seq}: param1 sent {a.param1:.2f}, stored {b.param1:.2f}"
+            )
+        if a.command == CMD_CHANGE_SPEED and abs(a.param2 - b.param2) > 0.05:
+            problems.append(
+                f"Item {a.seq}: speed sent {a.param2:.2f} m/s, stored {b.param2:.2f} m/s"
             )
 
     return problems

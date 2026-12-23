@@ -710,8 +710,7 @@ class MissionUpload(BaseModel):
     waypoints: list[tuple[float, float]]
     altitude_m: float
     trigger_distance_m: float
-    ground_speed_ms: float = 8.0
-    terrain: bool = False
+    ground_speed_ms: float = Field(default=8.0, gt=0, le=30)
     home: tuple[float, float] | None = None
     boundary: list[tuple[float, float]] | None = None
 
@@ -799,7 +798,6 @@ def companion_mission(request: MissionUpload) -> dict:
             list(request.home) if request.home else None,
             [list(v) for v in request.boundary] if request.boundary else None,
             request.ground_speed_ms,
-            terrain=request.terrain,
         )
     except CompanionError as error:
         raise HTTPException(502, str(error))

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>drone-gcs</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<link rel="stylesheet" href="style.css?v=6">
+<link rel="stylesheet" href="style.css?v=7">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script type="importmap">
 {
@@ -98,14 +98,6 @@
             <option value="crosshatch">Crosshatch — 3D model</option>
           </select>
         </label>
-        <label class="check-label">
-          <input type="checkbox" id="in-terrain">
-          <span>Terrain following (altitude above ground)</span>
-        </label>
-        <p id="terrain-note" class="hint-block hidden">
-          Altitude is measured above the terrain surface using SRTM data, not
-          above the launch point. Requires SRTM tiles on the Pi.
-        </p>
         <label class="check-label">
           <input type="checkbox" id="in-keep-inside" checked>
           <span>Stay inside the boundary</span>
@@ -338,9 +330,9 @@ function toast(message, tone) {
   }, 3200);
 }
 </script>
-<script src="planner.js?v=5"></script>
-<script src="plan.js?v=5"></script>
-<script src="fly.js?v=5"></script>
+<script src="planner.js?v=6"></script>
+<script src="plan.js?v=6"></script>
+<script src="fly.js?v=6"></script>
 <script type="module" src="app.js?v=16"></script>
 </body>
 </html>

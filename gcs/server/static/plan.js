@@ -153,7 +153,6 @@
     keepInside: document.getElementById("in-keep-inside"),
     autoHeading: document.getElementById("in-auto-heading"),
     wind: document.getElementById("in-wind"),
-    terrain: document.getElementById("in-terrain"),
   };
 
   const outputs = {
@@ -176,7 +175,6 @@
     outputs.weight.textContent = `${Number(inputs.weight.value).toFixed(2)} kg`;
     document.getElementById("out-wind").textContent = `${inputs.wind.value} m/s`;
     inputs.heading.disabled = inputs.autoHeading.checked;
-    document.getElementById("terrain-note").classList.toggle("hidden", !inputs.terrain.checked);
   }
 
   Object.values(inputs).forEach((input) => {
@@ -188,7 +186,7 @@
   });
 
   [inputs.altitude, inputs.speed, inputs.front, inputs.side, inputs.heading,
-   inputs.autoHeading, inputs.pattern, inputs.keepInside, inputs.wind, inputs.terrain].forEach((inp) => {
+   inputs.autoHeading, inputs.pattern, inputs.keepInside, inputs.wind].forEach((inp) => {
     inp.addEventListener("input", () => { state.settingsCustomized = true; updateSteps(); });
   });
   [inputs.weight, inputs.hover].forEach((inp) => {
@@ -231,7 +229,6 @@
       wind_speed_ms: Number(inputs.wind.value),
       measured_hover_min: inputs.hover.value ? Number(inputs.hover.value) : null,
       keep_inside: inputs.keepInside.checked,
-      terrain: inputs.terrain.checked,
     };
 
     let plan;

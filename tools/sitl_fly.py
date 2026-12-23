@@ -87,7 +87,7 @@ def main() -> None:
 
     params = SurveyParams(altitude_m=args.altitude, ground_speed_ms=8.0)
     plan = plan_survey(survey_square(SITL_HOME, args.side), CAM, params)
-    items = build_mission(plan, home=SITL_HOME)
+    items = build_mission(plan, home=SITL_HOME, ground_speed_ms=params.ground_speed_ms)
 
     print(
         f"Survey: {plan.area_acres:.1f} ac, {plan.line_count} lines, "

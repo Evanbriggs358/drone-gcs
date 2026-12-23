@@ -30,7 +30,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..link.state import VehicleState, apply_message
 from ..link.streams import AUTOPILOT, TelemetryRequester
@@ -64,6 +64,10 @@ USE_FAKE_CAMERA = os.environ.get("DRONE_FAKE_CAMERA", "").lower() in {"1", "true
 #: A jump in the autopilot's image numbers up to this size means lost triggers. A
 #: larger one, or a step backwards, means the flight controller restarted.
 MAX_LOST_TRIGGERS = 1000
+
+#: Speed for returning home, when the aircraft has none of its own set. The same as
+#: ArduCopter's default, so uploading a slow survey does not change the return.
+RETURN_SPEED_MS = 10.0
 
 #: Reconnect if the aircraft says nothing for this long. Heartbeats come at 1 Hz.
 SILENT_LINK_S = 10.0
@@ -516,10 +520,8 @@ class MissionRequest(BaseModel):
     #: exactly — not a hull of the waypoints — because a drawn boundary usually
     #: traces real obstacles.
     boundary: list[tuple[float, float]] | None = None
-    #: Planned ground speed, used to cap WPNAV_SPEED on the FC.
-    ground_speed_ms: float = 8.0
-    #: Altitude is above terrain (SRTM), not above the launch point.
-    terrain: bool = False
+    #: The speed the survey was planned at. The mission sets it.
+    ground_speed_ms: float = Field(default=8.0, gt=0, le=30)
     #: Write an inclusion fence and enable it, so the autopilot enforces the
     #: boundary itself with no link required.
     fence: bool = True
@@ -735,7 +737,7 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
         plan,
         trigger_distance_m=request.trigger_distance_m,
         home=tuple(request.home) if request.home else None,
-        terrain=request.terrain,
+        ground_speed_ms=request.ground_speed_ms,
     )
 
     try:
@@ -754,6 +756,7 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
     result = {
         "items": len(items),
         "trigger_distance_m": request.trigger_distance_m,
+        "ground_speed_ms": request.ground_speed_ms,
         "verified": True,
         "fence": None,
     }
@@ -761,7 +764,7 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
     if request.fence:
         result["fence"] = _upload_fence(request)
 
-    result["failsafes"] = _set_failsafes(request.altitude_m, request.ground_speed_ms, request.terrain)
+    result["failsafes"] = _set_failsafes(request.ground_speed_ms)
 
     return result
 
@@ -867,6 +870,19 @@ def _upload_fence(request: MissionRequest) -> dict:
     }
 
 
+def _get_param(link, name: str, timeout: float = 4.0) -> float | None:
+    """Read one parameter while holding the link. None if it is not answered."""
+    link.mav.param_request_read_send(
+        link.target_system, link.target_component, name.encode(), -1
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = link.recv_match(type="PARAM_VALUE", blocking=True, timeout=1.0)
+        if msg is not None and msg.param_id.strip("\x00") == name:
+            return msg.param_value
+    return None
+
+
 def _set_param(link, name: str, value: float, timeout: float = 4.0) -> bool:
     """Set a parameter and confirm the echo. Silent failure otherwise."""
     from pymavlink import mavutil
@@ -883,7 +899,7 @@ def _set_param(link, name: str, value: float, timeout: float = 4.0) -> bool:
     return False
 
 
-def _set_failsafes(altitude_m: float, ground_speed_ms: float = 8.0, terrain: bool = False) -> dict:
+def _set_failsafes(ground_speed_ms: float) -> dict:
     """Configure ArduPilot failsafe parameters for a mapping mission.
 
     These are onboard — the autopilot enforces them with no link required.
@@ -900,16 +916,17 @@ def _set_failsafes(altitude_m: float, ground_speed_ms: float = 8.0, terrain: boo
                     3.5 * (worker.vehicle.cells or 4)),
                 "BATT_CRT_VOLT": _set_param(link, "BATT_CRT_VOLT",
                     3.3 * (worker.vehicle.cells or 4)),
-                "RTL_ALT": _set_param(link, "RTL_ALT",
-                    max(1500, int(altitude_m * 100))),
-                "WPNAV_SPEED": _set_param(link, "WPNAV_SPEED",
-                    int(ground_speed_ms * 100)),
-                "WPNAV_ACCEL": _set_param(link, "WPNAV_ACCEL",
-                    min(250, int(ground_speed_ms * 50))),
-                "ARMING_CHECK": _set_param(link, "ARMING_CHECK", 1),
+                # The mission sets the speed too, but the autopilot forgets that
+                # when AUTO is left and re-entered, and falls back to this.
+                "WP_SPD": _set_param(link, "WP_SPD", ground_speed_ms),
             }
-            if terrain:
-                applied["TERRAIN_ENABLE"] = _set_param(link, "TERRAIN_ENABLE", 1)
+            # Unset, the return home would use WP_SPD, so a slow survey would make
+            # a low-battery return slow as well. A speed set by hand is kept.
+            return_speed = _get_param(link, "RTL_SPEED_MS")
+            if return_speed is not None and return_speed > 0:
+                applied["RTL_SPEED_MS"] = True
+            else:
+                applied["RTL_SPEED_MS"] = _set_param(link, "RTL_SPEED_MS", RETURN_SPEED_MS)
     except (RuntimeError, TimeoutError):
         return {"set": False, "error": "could not reach the flight controller"}
 

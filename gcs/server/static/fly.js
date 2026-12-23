@@ -492,7 +492,6 @@
           altitude_m: Number(document.getElementById("in-altitude").value),
           trigger_distance_m: plan.stats.photo_spacing_m,
           ground_speed_ms: Number(document.getElementById("in-speed").value),
-          terrain: document.getElementById("in-terrain").checked,
           home: plan.waypoints[0],
           boundary: window.planner.state.vertices,
         }),
@@ -512,9 +511,23 @@
         : `<p class="check warn"><b>No geofence</b><span>The mission was uploaded
            without a boundary.</span></p>`;
 
+      // The mission carries the speed, but Pause then Resume drops back to the
+      // aircraft's own setting, so that has to match too.
+      const settings = data.failsafes || {};
+      const confirmed = (name) => settings.set && !settings.unconfirmed.includes(name);
+      const speed = (confirmed("WP_SPD") ? "" :
+        `<p class="check warn"><b>Speed after Pause and Resume not confirmed</b>
+         <span>The aircraft may fly faster than planned after resuming. Check that
+         WP_SPD is ${data.ground_speed_ms} before flying.</span></p>`) +
+        (confirmed("RTL_SPEED_MS") ? "" :
+        `<p class="check warn"><b>Return speed not confirmed</b>
+         <span>The aircraft may return home at survey speed, even on a low battery.
+         Check RTL_SPEED_MS before flying.</span></p>`);
+
       result.innerHTML = `<p class="check good"><b>Mission uploaded</b>
         <span>${data.items} items, verified by readback. Camera every
-        ${data.trigger_distance_m} m.</span></p>` + fence;
+        ${data.trigger_distance_m} m, flying at ${data.ground_speed_ms} m/s.</span></p>`
+        + speed + fence;
       if (window.planner) {
         window.planner.flyState = window.planner.flyState || {};
         window.planner.flyState.missionUploaded = true;

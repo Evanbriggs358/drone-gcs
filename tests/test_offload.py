@@ -208,3 +208,30 @@ def test_empty_photo_is_reported_as_failed(tmp_path):
     assert not result.complete
     assert [t.name for t in result.failed] == ["IMG_0003.jpg"]
     assert result.downloaded == 2
+
+
+class TestMissionUpload:
+    def send(self, monkeypatch, reply):
+        import json
+
+        client = CompanionClient("http://stub")
+        sent = []
+        monkeypatch.setattr(
+            client, "_read_json", lambda r: (sent.append(json.loads(r.data)), reply)[1])
+        client.upload_mission([[1, 2]], 40, 12, ground_speed_ms=6.5)
+        return sent[0]
+
+    def test_the_speed_is_sent(self, monkeypatch):
+        assert self.send(monkeypatch, {"ground_speed_ms": 6.5})["ground_speed_ms"] == 6.5
+
+    @pytest.mark.parametrize("reply", [{"verified": True}, {"ground_speed_ms": 8.0}])
+    def test_a_pi_that_ignores_the_speed_is_not_a_success(self, monkeypatch, reply):
+        with pytest.raises(CompanionError, match="out of date"):
+            self.send(monkeypatch, reply)
+
+
+def test_a_discovered_companion_gets_the_normal_time_limit(monkeypatch):
+    """The short limit for finding it is too short for an upload."""
+    monkeypatch.setattr(CompanionClient, "_discover_mdns", classmethod(lambda cls, **k: None))
+    monkeypatch.setattr(CompanionClient, "health", lambda self: {})
+    assert CompanionClient.discover(("http://stub",)).timeout == CompanionClient("x").timeout

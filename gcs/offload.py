@@ -111,7 +111,7 @@ class CompanionClient:
             client = cls(url, timeout=timeout)
             try:
                 client.health()
-                return client
+                return cls(url)  # the short limit is only for finding it
             except CompanionError:
                 continue
         return None
@@ -139,7 +139,7 @@ class CompanionClient:
                 try:
                     client = cls(url, timeout=timeout)
                     client.health()
-                    result.append(client)
+                    result.append(cls(url))
                 except CompanionError:
                     pass
 
@@ -208,7 +208,6 @@ class CompanionClient:
         home: list[float] | None = None,
         boundary: list[list[float]] | None = None,
         ground_speed_ms: float = 8.0,
-        terrain: bool = False,
     ) -> dict:
         """Ask the companion to write a mission to the flight controller."""
         payload = json.dumps({
@@ -218,7 +217,6 @@ class CompanionClient:
             "home": home,
             "boundary": boundary,
             "ground_speed_ms": ground_speed_ms,
-            "terrain": terrain,
         }).encode()
         request = urllib.request.Request(
             f"{self.base_url}/mission/upload",
@@ -226,7 +224,15 @@ class CompanionClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        return self._read_json(request)
+        result = self._read_json(request)
+        # An older service on the Pi ignores the speed and still says "verified".
+        stored = result.get("ground_speed_ms")
+        if stored is None or abs(stored - ground_speed_ms) > 0.05:
+            raise CompanionError(
+                "the mission was stored without the planned speed; the software on the "
+                "Pi is probably out of date. Do not fly this mission"
+            )
+        return result
 
     def set_mode(self, mode: str) -> dict:
         """Switch the flight controller to a different flight mode."""
