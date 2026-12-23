@@ -8,6 +8,8 @@ awkward to provoke against a live service.
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from gcs.offload import DEFAULT_CANDIDATES, CompanionClient, CompanionError, OffloadResult, PhotoTransfer
@@ -22,6 +24,17 @@ class StubClient(CompanionClient):
         self.fail_times = fail_times
         self.truncate_to = truncate_to
         self.requests: list[tuple[str, int]] = []
+        self.retry_wait_s = 0
+
+    def _get_json(self, path):
+        name, _, query = path.rsplit("/check", 1)[0].rsplit("/", 1)[-1], *path.partition("?first=")[1:]
+        data = {"manifest": b"{}\n", **self.contents}.get(name)
+        if data is None:
+            error = CompanionError("not found")
+            error.status = 404
+            raise error
+        start = data[:int(query)] if query else data
+        return {"bytes": len(data), "sha256": hashlib.sha256(start).hexdigest()}
 
     def photos(self, session):
         return [{"name": n, "bytes": len(b)} for n, b in self.contents.items()]
@@ -98,11 +111,13 @@ class TestSkipAndResume:
         assert transfer.transferred_bytes == 600  # only the missing tail
         assert (images / "IMG_0001.jpg").read_bytes() == b"a" * 1000
 
-    def test_oversized_local_file_is_restarted(self, tmp_path):
-        """A local file bigger than the source is corrupt, not resumable."""
+    @pytest.mark.parametrize("local", [b"x" * 5000, b"x" * 1000, b"x" * 400])
+    def test_a_damaged_local_file_is_replaced(self, tmp_path, local):
+        """Even one of exactly the right size."""
         images = tmp_path / "flight" / "images"
         images.mkdir(parents=True)
-        (images / "IMG_0001.jpg").write_bytes(b"x" * 5000)
+        (images.parent / "captures.jsonl").write_bytes(b"{}\n")  # so it is the same flight
+        (images / "IMG_0001.jpg").write_bytes(local)
 
         client = StubClient(dict(PHOTOS))
         result = client.download_session("flight", tmp_path)
@@ -140,7 +155,7 @@ class TestFailureHandling:
         result = client.download_session("flight", tmp_path, attempts=1)
 
         assert not result.complete
-        assert "size mismatch" in result.failed[0].error
+        assert "only 100 of 1000 bytes" in result.failed[0].error
 
     def test_exit_status_reflects_failure(self, tmp_path):
         client = StubClient(dict(PHOTOS), fail_times=99)
@@ -165,16 +180,41 @@ class TestPhotoLog:
         assert "photo log FAILED" in result.summary()
 
 
-class TestSplitFlight:
-    def test_every_folder_of_the_flight_is_found_in_order(self, monkeypatch):
+def listing(name, flight=None, part=1, photos=3, log=True, active=False):
+    return {"name": name, "flight": flight or name, "part": part, "photos": photos,
+            "log": log, "active": active}
+
+
+class TestFindFlight:
+    """The Pi lists flights newest first, by its own count."""
+
+    def find(self, monkeypatch, name, *sessions):
         client = StubClient({})
-        monkeypatch.setattr(client, "sessions", lambda: [
-            {"name": "c", "flight": "a", "part": 2}, {"name": "b", "flight": "b", "part": 1},
-            {"name": "a", "flight": "a", "part": 1},
-        ])
-        assert client.flight_parts("c") == ["a", "c"]
-        assert client.flight_parts("b") == ["b"]
-        assert client.flight_parts("unknown") == ["unknown"]
+        monkeypatch.setattr(client, "sessions", lambda: list(sessions))
+        return client.find_flight(name)
+
+    def test_a_split_flight_is_found_whole_from_any_folder(self, monkeypatch):
+        all_of_them = [listing("c", "a", 2), listing("b"), listing("a", "a", 1)]
+        for name, parts in (("c", ["a", "c"]), ("a", ["a", "c"]), ("b", ["b"]),
+                            ("", ["a", "c"]), ("  ", ["a", "c"])):
+            assert self.find(monkeypatch, name, *all_of_them) == parts
+
+    def test_blank_skips_folders_where_nothing_was_triggered(self, monkeypatch):
+        empty = listing("armed-only", photos=0, log=False)
+        assert self.find(monkeypatch, "", empty, listing("flight")) == ["flight"]
+
+    def test_blank_does_not_skip_a_flight_that_lost_every_photo(self, monkeypatch):
+        assert self.find(monkeypatch, "", listing("bad", photos=0), listing("old")) == ["bad"]
+
+    @pytest.mark.parametrize("name, sessions, why", [
+        ("nope", [listing("a")], "no flight called"),
+        ("", [], "no photos"),
+        ("", [listing("now", active=True), listing("a")], "still being recorded"),
+        ("a", [listing("b", "a", 2, active=True), listing("a")], "still being recorded"),
+    ])
+    def test_it_says_why_not(self, monkeypatch, name, sessions, why):
+        with pytest.raises(CompanionError, match=why):
+            self.find(monkeypatch, name, *sessions)
 
 
 class TestSummary:

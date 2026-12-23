@@ -36,7 +36,7 @@ from ..planning import (
 )
 from ..link.fence import build_fence, build_fence_around_waypoints, contains
 from ..offload import CompanionClient, CompanionError
-from ..processing.odm import find_products, run_reconstruction, stream_reconstruction, Progress, ReconstructionError
+from ..processing.odm import docker_problem, find_products, run_reconstruction, stream_reconstruction, Progress, ReconstructionError
 
 log = logging.getLogger(__name__)
 
@@ -403,6 +403,13 @@ def save_site(request: SiteSave) -> dict:
     SITES_DIR.mkdir(parents=True, exist_ok=True)
     data = request.model_dump()
     path = _site_file(request.name)
+    try:
+        existing = _json.loads(path.read_text())["name"]
+    except (OSError, ValueError, KeyError, TypeError):
+        existing = request.name
+    if existing != request.name:
+        # "Field A" and "field-a" share a file, so this would replace the other one.
+        raise HTTPException(409, f"that name is too close to {existing!r}. Choose another")
     path.write_text(_json.dumps(data, indent=2))
     return data
 
@@ -423,7 +430,8 @@ _reconstruct_status: dict | None = None
 
 
 class OffloadRequest(BaseModel):
-    session: str
+    #: Blank for the latest flight.
+    session: str = ""
 
 
 @app.post("/api/offload")
@@ -454,8 +462,9 @@ def start_offload(request: OffloadRequest) -> dict:
                 _offload_status["bytes"] += transfer.transferred_bytes
 
             # A flight split by a restart is several folders; fetch all of them.
-            parts = client.flight_parts(request.session)
+            parts = client.find_flight(request.session)
             _offload_status["parts"] = parts
+            _offload_status["session"] = parts[0]
             results = [
                 client.download_session(part, DATA_ROOT, on_progress=on_progress)
                 for part in parts
@@ -464,7 +473,7 @@ def start_offload(request: OffloadRequest) -> dict:
             _offload_status["downloaded"] = sum(r.downloaded for r in results)
             _offload_status["skipped"] = sum(r.skipped for r in results)
             _offload_status["failed"] = sum(len(r.failed) for r in results)
-            summary = "; ".join(r.summary() for r in results)
+            summary = f"{parts[0]}: " + "; ".join(r.summary() for r in results)
             if len(parts) > 1:
                 summary = f"One flight in {len(parts)} folders ({', '.join(parts)}): {summary}"
             _offload_status["summary"] = summary
@@ -497,9 +506,13 @@ def start_reconstruct(request: ReconstructRequest) -> dict:
         raise HTTPException(409, "a reconstruction is already running")
 
     project_dir = (DATA_ROOT / request.project).resolve()
+    if project_dir.parent != DATA_ROOT.resolve():
+        raise HTTPException(400, "invalid project name")
     images_dir = project_dir / "images"
     if not images_dir.is_dir():
         raise HTTPException(404, "no images folder for this project")
+    if problem := docker_problem():
+        raise HTTPException(503, problem)
 
     _reconstruct_status = {"running": True, "project": request.project,
                            "stage": None, "description": "Starting",
@@ -713,6 +726,7 @@ class MissionUpload(BaseModel):
     ground_speed_ms: float = Field(default=8.0, gt=0, le=30)
     home: tuple[float, float] | None = None
     boundary: list[tuple[float, float]] | None = None
+    fence_max_altitude_m: float | None = None
 
 
 def _require_companion() -> CompanionClient:
@@ -806,6 +820,7 @@ def companion_mission(request: MissionUpload) -> dict:
             list(request.home) if request.home else None,
             [list(v) for v in request.boundary] if request.boundary else None,
             request.ground_speed_ms,
+            request.fence_max_altitude_m,
         )
     except CompanionError as error:
         raise HTTPException(502, str(error))
@@ -815,29 +830,14 @@ class ModeChange(BaseModel):
     mode: str
 
 
-class ArmDisarm(BaseModel):
-    arm: bool
-    force: bool = False
-
-
 @app.post("/api/companion/mode")
 def companion_mode(request: ModeChange) -> dict:
     """Switch flight mode on the aircraft: AUTO, LOITER, RTL, LAND, BRAKE."""
-    client = _require_companion()
+    client = _manager.client
+    if client is None and _manager.url:
+        client = CompanionClient(_manager.url)  # do not wait for the next reconnect
     try:
-        return client.set_mode(request.mode)
-    except CompanionError as error:
-        raise HTTPException(502, str(error))
-
-
-@app.post("/api/companion/arm")
-def companion_arm(request: ArmDisarm) -> dict:
-    """Arm or disarm the aircraft motors."""
-    client = _require_companion()
-    try:
-        if request.arm:
-            return client.arm(force=request.force)
-        return client.disarm(force=request.force)
+        return (client or _require_companion()).set_mode(request.mode)
     except CompanionError as error:
         raise HTTPException(502, str(error))
 

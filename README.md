@@ -25,7 +25,7 @@ offloaded, reconstructed, and viewed as an orthomosaic and 3D model.
 | Geofence — keep-inside boundary with turn overshoot | ✅ Working |
 | Ground station UI — map, planning, pre-flight, live tracking | ✅ Working |
 | Mission build, upload, and readback verification | ✅ Working |
-| In-flight controls — pause, resume, RTL, land, arm, disarm | ✅ Working |
+| In-flight controls — pause, resume, return, land | ✅ Working |
 | Live camera preview from the Pi | ✅ Working |
 | GCS-side telemetry recording (JSONL black box) | ✅ Working |
 | Battery gauge with low-battery warnings | ✅ Working |
@@ -79,11 +79,12 @@ flight live on a 2D map with telemetry: altitude, speed, battery gauge, GPS, win
 photo count.
 
 Flight controls: pause (hold position), resume autonomous mission, return to launch,
-land immediately, arm motors, and emergency disarm (with force option and double
-confirmation). The FlySky RC transmitter remains the pilot's authority at all times.
+and land immediately. A button reports success only once the drone itself reports the new
+mode. Resume works only when the drone is armed and already in the air. Arming and
+disarming are done on the RC transmitter only; the Pi refuses both. The FlySky RC transmitter remains the pilot's authority at all times.
 
 Live camera preview streams from the Pi at ~1 fps so you can see what the camera
-sees before and during a flight.
+sees before a flight. It stops while the drone is armed, so it never delays a survey photo.
 
 If the WiFi link drops, the GCS reconnects automatically. The aircraft continues its
 mission independently — the flight controller owns the survey, not the ground
@@ -91,7 +92,9 @@ station. GCS-side telemetry is recorded to a JSONL file as a black-box log.
 
 ### Analyse
 
-Offload geotagged photos with resume-on-interrupt. Coverage analysis shows a
+Offload geotagged photos with resume-on-interrupt. Every file, including the photo log, is
+checked against the Pi's copy, and nothing is deleted from the Pi. Leave the name blank for
+the latest flight. Coverage analysis shows a
 per-cell overlap heatmap over the survey polygon — find gaps while still on site.
 
 Flight-log diagnostics parse ArduPilot `.BIN` logs for vibration, compass health,

@@ -100,3 +100,30 @@ class TestSitePersistence:
     def test_reject_too_few_vertices(self):
         r = save(polygon=[[47.6, -122.3], [47.6, -122.2]])
         assert r.status_code == 422
+
+
+def test_a_similar_name_does_not_replace_another_flight():
+    """Both would be kept in the same file."""
+    assert save("North Field").status_code == 200
+    assert save("north-field", altitude_m=30).status_code == 409
+    assert client.get("/api/sites").json()[0]["altitude_m"] == 80
+    assert save("North Field", altitude_m=30).status_code == 200
+
+
+# -- reconstruction ------------------------------------------------------------
+
+
+def test_reconstruction_says_when_docker_is_not_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(_server_mod, "DATA_ROOT", tmp_path)
+    (tmp_path / "flight" / "images").mkdir(parents=True)
+    monkeypatch.setattr(_server_mod, "docker_problem", lambda: "Docker Desktop is not running")
+    reply = client.post("/api/reconstruct", json={"project": "flight"})
+    assert reply.status_code == 503 and "not running" in reply.json()["detail"]
+
+
+@pytest.mark.parametrize("name", ["..", "../other", "", "flight/images"])
+def test_reconstruction_stays_inside_the_data_folder(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(_server_mod, "DATA_ROOT", tmp_path / "data")
+    for folder in ("images", "data/images", "other/images", "data/flight/images/images"):
+        (tmp_path / folder).mkdir(parents=True)
+    assert client.post("/api/reconstruct", json={"project": name}).status_code == 400

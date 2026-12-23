@@ -56,11 +56,11 @@ Consequences:
 The app uploads a mission and monitors it. In-flight, the GCS provides:
 
 - **Pause** — switches to LOITER (hold position)
-- **Resume** — switches back to AUTO
+- **Resume** — switches back to AUTO. Refused unless armed and already in the air
 - **Return to launch** — switches to RTL
 - **Land immediately** — switches to LAND
-- **Arm motors** — with single confirmation dialog
-- **Disarm motors** — with double confirmation and force-disarm option (`param2=21196`)
+
+Arming and disarming are done on the RC transmitter only. The Pi refuses both.
 
 **The FlySky RC transmitter remains the pilot's authority at all times** and can
 override any GCS-initiated mode. The RC link is the abort path.
@@ -195,8 +195,7 @@ Defaults: 70% front / 70% side, matching the previous system.
 - Write waypoints + `CAM_TRIGG_DIST` to the flight controller
 - **Read the mission back off the FC and diff it against what was sent** — never
   trust a silent success
-- Arm from GCS with single confirmation, or arm from FlySky transmitter
-- Disarm from GCS with double confirmation and force-disarm option
+- Arm, take off and disarm from the FlySky transmitter only
 - Explicit state display: mission loaded → armed → in progress
 
 ### Phase D — In-flight monitoring ✅
@@ -208,8 +207,8 @@ Defaults: 70% front / 70% side, matching the previous system.
   flight mode
 - **Battery gauge** with visual bar and toast warnings at 30% and 15%
 - **Wind estimation** displayed live during flight
-- **In-flight controls:** pause (LOITER), resume (AUTO), RTL, land, arm, disarm
-- Live camera preview — ~1 fps JPEG stream from the Pi
+- **In-flight controls:** pause (LOITER), resume (AUTO), return (RTL), land
+- Live camera preview before flight — ~1 fps JPEG stream from the Pi, off while armed
 - Auto-reconnect when WiFi drops, with stale-data visual indicator
 - **GCS-side telemetry recording** — JSONL black-box log with flush-after-write for
   crash safety. Browsable and downloadable from the GCS after the flight

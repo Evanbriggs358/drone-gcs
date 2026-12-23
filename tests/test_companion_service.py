@@ -50,6 +50,12 @@ class _FakeWorker:
 
     aircraft = "unknown"
 
+    def is_recording(self, session):
+        return session is not None and session is self.session
+
+    def preview_blocked_because(self):
+        return None
+
     def begin_session(self, name, trigger_distance_m):
         from gcs.companion.capture import CaptureSession
 
@@ -258,7 +264,7 @@ class TestListPhotos:
 
 
 # ---------------------------------------------------------------------------
-# /sessions/{name}/photos/{filename}
+# /sessions/{name}/photos/{filename}, and arming
 # ---------------------------------------------------------------------------
 
 class TestGetPhoto:

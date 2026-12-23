@@ -220,7 +220,7 @@ the installed dialect.
 - ✅ Photo store and offload endpoints
 - ✅ Live camera preview endpoint (lores stream, ~1 fps JPEG)
 - ✅ SRTM terrain data server — caches `.hgt` tiles, responds to `TERRAIN_REQUEST`
-- ✅ Arm/disarm endpoint via `MAV_CMD_COMPONENT_ARM_DISARM`
+- Arm/disarm removed: done on the RC transmitter only
 - ✅ Developed against SITL + fake camera; swapped to real hardware later
 - **Exit criteria met:** service runs a full simulated mission producing geotagged
   synthetic images
@@ -396,7 +396,7 @@ hardware-dependent:
 - ✅ Saving and reloading named survey sites
 - ✅ Reconstruction triggered from the browser
 - ✅ Field networking: the Pi's own hotspot, found by address or mDNS, with auto-reconnect
-- ✅ In-flight controls (pause, resume, RTL, land, arm, disarm)
+- ✅ In-flight controls (pause, resume, return, land)
 - ✅ GCS-side telemetry recording
 - ✅ Live camera preview
 - ✅ Battery gauge with low-battery warnings

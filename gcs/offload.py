@@ -11,10 +11,16 @@ what is essentially a file copy.
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
+import os
 import socket
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +46,24 @@ def _reason(error: urllib.error.HTTPError) -> str | None:
 class CompanionError(RuntimeError):
     """The companion service could not be reached or returned an error."""
 
+    #: The HTTP status, if the Pi answered at all.
+    status: int | None = None
+
+
+class _Damaged(CompanionError):
+    """This file did not arrive whole, but the Pi can still be reached."""
+
+
+def _error(message: str, cause: Exception) -> CompanionError:
+    error = CompanionError(message)
+    error.status = getattr(cause, "code", None)
+    return error
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
 
 @dataclass
 class PhotoTransfer:
@@ -63,6 +87,7 @@ class OffloadResult:
     #: Set when the photo log did not arrive. Without it nobody can tell how many
     #: photos were missed.
     log_error: str | None = None
+    plan_error: str | None = None
 
     @property
     def downloaded(self) -> int:
@@ -82,7 +107,7 @@ class OffloadResult:
 
     @property
     def complete(self) -> bool:
-        return not self.failed and self.log_error is None
+        return not (self.failed or self.log_error or self.plan_error)
 
     def summary(self) -> str:
         megabytes = self.bytes_transferred / 1024**2
@@ -93,11 +118,44 @@ class OffloadResult:
             parts.append(f"{len(self.failed)} FAILED")
         if self.log_error:
             parts.append("photo log FAILED")
-        return f"{', '.join(parts)} ({megabytes:.1f} MB)"
+        if self.plan_error:
+            parts.append("survey plan FAILED")
+        text = f"{', '.join(parts)} ({megabytes:.1f} MB)"
+        if not self.complete:
+            errors = [self.log_error, self.plan_error, *(t.error for t in self.failed)]
+            text += f". {next(e for e in errors if e)}. Offload again to carry on from here"
+        elif self.transfers:
+            text += ", every file checked"
+        return text
+
+
+#: How long to wait for the Pi to confirm a flight mode. It takes up to 5 s itself.
+MODE_TIMEOUT_S = 8.0
+
+#: For each Pi, its recent clock readings: (clock id, its time minus ours, when read).
+_pi_clocks: dict[str, deque] = {}
+
+
+def _pi_clock(base_url: str) -> tuple[str, float] | None:
+    """The Pi's clock id, and what to add to our time to get its time."""
+    now = time.monotonic()
+    seen = [r for r in list(_pi_clocks.get(base_url, ())) if now - r[2] < 120]
+    if not seen:
+        return None
+    current = seen[-1][0]
+    # A delay on the way makes a reading too low, so the highest is the best.
+    return current, max(offset for name, offset, _ in seen if name == current)
+
+
+def _session_path(session: str) -> str:
+    return f"/sessions/{urllib.parse.quote(session, safe='')}"
 
 
 class CompanionClient:
     """HTTP client for the Pi's companion service."""
+
+    #: Wait this long before trying a file again, for a short WiFi dropout to pass.
+    retry_wait_s = 2.0
 
     def __init__(self, base_url: str, timeout: float = 30.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -173,20 +231,30 @@ class CompanionClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 return response.read()
+        except urllib.error.HTTPError as error:
+            raise _error(_reason(error) or f"/preview: {error}", error) from error
         except (urllib.error.URLError, socket.timeout, OSError) as error:
             raise CompanionError(f"/preview: {error}") from error
 
     def health(self) -> dict:
-        return self._get_json("/health")
+        return self._timed(self._get_json("/health"))
 
     def status(self) -> dict:
-        return self._get_json("/status")
+        return self._timed(self._get_json("/status"))
+
+    def _timed(self, reply: dict) -> dict:
+        """Note how far the Pi's clock is from this computer's."""
+        if clock := reply.get("clock"):
+            now = time.monotonic()
+            seen = _pi_clocks.setdefault(self.base_url, deque(maxlen=30))
+            seen.append((clock["id"], clock["s"] - now, now))
+        return reply
 
     def sessions(self) -> list[dict]:
         return self._get_json("/sessions")
 
     def photos(self, session: str) -> list[dict]:
-        return self._get_json(f"/sessions/{session}/photos")
+        return self._get_json(f"{_session_path(session)}/photos")
 
     def start_session(self, name: str | None = None, trigger_distance_m: float | None = None) -> dict:
         payload = json.dumps(
@@ -222,6 +290,7 @@ class CompanionClient:
         home: list[float] | None = None,
         boundary: list[list[float]] | None = None,
         ground_speed_ms: float = 8.0,
+        fence_max_altitude_m: float | None = None,
     ) -> dict:
         """Ask the companion to write a mission to the flight controller."""
         payload = json.dumps({
@@ -231,6 +300,7 @@ class CompanionClient:
             "home": home,
             "boundary": boundary,
             "ground_speed_ms": ground_speed_ms,
+            "fence_max_altitude_m": fence_max_altitude_m,
         }).encode()
         request = urllib.request.Request(
             f"{self.base_url}/mission/upload",
@@ -249,35 +319,36 @@ class CompanionClient:
         return result
 
     def set_mode(self, mode: str) -> dict:
-        """Switch the flight controller to a different flight mode."""
-        payload = json.dumps({"mode": mode}).encode()
-        request = urllib.request.Request(
-            f"{self.base_url}/mode",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        return self._read_json(request)
-
-    def arm(self, force: bool = False) -> dict:
-        payload = json.dumps({"arm": True, "force": force}).encode()
-        request = urllib.request.Request(
-            f"{self.base_url}/arm",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        return self._read_json(request)
-
-    def disarm(self, force: bool = False) -> dict:
-        payload = json.dumps({"arm": False, "force": force}).encode()
-        request = urllib.request.Request(
-            f"{self.base_url}/arm",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        return self._read_json(request)
+        """Change the flight mode. The Pi refuses it if it arrives late or out of order."""
+        pressed = time.monotonic()
+        quick = CompanionClient(self.base_url, timeout=MODE_TIMEOUT_S)
+        for last_try in (False, True):
+            try:
+                clock = _pi_clock(self.base_url)
+                if clock is None:
+                    quick.health()
+                    clock = _pi_clock(self.base_url)
+                if clock is None:
+                    raise CompanionError("the Pi's software is too old. Update it")
+                name, offset = clock
+                body = {"mode": mode, "clock": name, "pressed_s": pressed + offset}
+                return quick._read_json(urllib.request.Request(
+                    f"{self.base_url}/mode",
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                ))
+            except CompanionError as error:
+                if error.status == 412 and not last_try:  # the Pi's service restarted
+                    _pi_clocks.pop(self.base_url, None)
+                    continue
+                if error.status is None and isinstance(error.__cause__, OSError):
+                    raise CompanionError(
+                        "no answer from the Pi, so it may or may not have been sent. "
+                        "Use your RC transmitter"
+                    ) from error
+                raise
+        raise AssertionError("not reached")
 
     # -- transfer ----------------------------------------------------------
 
@@ -286,98 +357,162 @@ class CompanionClient:
         session: str,
         destination_root: str | Path,
         on_progress=None,
-        attempts: int = 3,
+        attempts: int = 4,
     ) -> OffloadResult:
-        """Copy a flight's imagery and manifest to the ground station.
+        """Copy a flight's photos, photo log and plan to the ground station.
 
-        Safe to re-run: files already present at the expected size are skipped,
-        and partial files resume from where they stopped.
+        Safe to re-run. Each file is downloaded under a temporary name and only gets
+        its real one once its checksum matches the Pi's, so a file that is present is
+        complete. Nothing is ever deleted from the Pi.
         """
-        destination = Path(destination_root) / session
+        pi = _session_path(session)
+        photos = self.photos(session)
+        destination = self._folder_for(session, Path(destination_root))
         images_dir = destination / "images"
         images_dir.mkdir(parents=True, exist_ok=True)
-
         result = OffloadResult(session=session, destination=destination)
 
-        for _ in range(attempts):
-            try:
-                self._download_file(
-                    f"/sessions/{session}/manifest", destination / "captures.jsonl"
-                )
-                result.log_error = None
-                break
-            except CompanionError as error:
-                # Not fatal: the images still matter. But it must be reported.
-                result.log_error = str(error)
-
         try:
-            self._download_file(f"/sessions/{session}/plan", destination / "plan.json")
-        except CompanionError:
-            pass  # only flights in AUTO have one, and the check works without it
+            self._fetch(f"{pi}/manifest", destination / "captures.jsonl", attempts)
+        except CompanionError as error:
+            if photos or error.status != 404:  # with no triggers there is no log
+                result.log_error = f"photo log: {error}"
+        try:
+            self._fetch(f"{pi}/plan", destination / "plan.json", attempts)
+        except CompanionError as error:
+            if error.status != 404:  # only flights in AUTO have one
+                result.plan_error = f"survey plan: {error}"
 
-        photos = self.photos(session)
-        if not photos and result.log_error and "404" in result.log_error:
-            result.log_error = None  # nothing was triggered, so there is no log
+        lost = False
         for index, photo in enumerate(photos, start=1):
-            transfer = self._transfer_photo(session, photo, images_dir, attempts)
+            transfer = PhotoTransfer(name=photo["name"], expected_bytes=int(photo["bytes"]))
+            if lost:
+                transfer.error = "not reached: the connection to the Pi was lost"
+            else:
+                lost = self._transfer_photo(pi, transfer, images_dir, attempts)
             result.transfers.append(transfer)
             if on_progress is not None:
                 on_progress(index, len(photos), transfer)
 
         return result
 
-    def flight_parts(self, session: str) -> list[str]:
-        """Every folder belonging to the same flight, in order.
-
-        A flight is split when the companion service restarts in mid-air.
-        """
+    def find_flight(self, name: str = "") -> list[str]:
+        """The folders of a flight, or of the latest one if no name is given."""
+        # Newest first, by the Pi's own count: its clock can be wrong.
         sessions = self.sessions()
-        flight = {s["name"]: s.get("flight", s["name"]) for s in sessions}.get(session)
-        parts = [s for s in sessions if flight and s.get("flight", s["name"]) == flight]
-        return [s["name"] for s in sorted(parts, key=lambda s: s.get("part", 1))] or [session]
+        name = name.strip()
+        if name:
+            chosen = next((s for s in sessions if s["name"] == name), None)
+            if chosen is None:
+                raise CompanionError(f"there is no flight called {name!r} on the Pi")
+        else:
+            chosen = next(
+                (s for s in sessions if s["photos"] or s.get("log") or s["active"]), None
+            )
+            if chosen is None:
+                raise CompanionError("there are no photos on the Pi")
+        flight = chosen.get("flight", chosen["name"])
+        parts = [s for s in sessions if s.get("flight", s["name"]) == flight]
+        if any(s["active"] for s in parts):
+            raise CompanionError(
+                f"{chosen['name']} is still being recorded. Land and disarm first"
+            )
+        return [s["name"] for s in sorted(parts, key=lambda s: s.get("part", 1))]
 
     def _transfer_photo(
-        self, session: str, photo: dict, images_dir: Path, attempts: int
-    ) -> PhotoTransfer:
-        name = photo["name"]
-        expected = int(photo["bytes"])
-        target = images_dir / name
-        transfer = PhotoTransfer(name=name, expected_bytes=expected)
-
-        if expected == 0:
-            # Matching sizes would call this complete, but there is no photo in it.
+        self, pi: str, transfer: PhotoTransfer, images_dir: Path, attempts: int
+    ) -> bool:
+        """Fetch one photo. True if the Pi can no longer be reached."""
+        if transfer.expected_bytes == 0:
+            # Its checksum would match, but there is no photo in it.
             transfer.error = "empty file on the drone, probably from a power cut"
-            return transfer
+            return False
+        name = urllib.parse.quote(transfer.name, safe="")
+        try:
+            self._fetch(
+                f"{pi}/photos/{name}", images_dir / Path(transfer.name).name, attempts, transfer
+            )
+        except CompanionError as error:
+            transfer.error = str(error)
+            return error.status is None and not isinstance(error, _Damaged)
+        return False
 
-        if target.exists() and target.stat().st_size == expected:
-            transfer.skipped = True
-            return transfer
-
-        for attempt in range(1, attempts + 1):
-            have = target.stat().st_size if target.exists() else 0
-            if have > expected:
-                target.unlink()  # corrupt or stale; start over
-                have = 0
-
+    def _fetch(
+        self, path: str, target: Path, attempts: int, transfer: PhotoTransfer | None = None
+    ) -> None:
+        """Download a file, carrying on from any earlier part of it, and check it."""
+        transfer = transfer or PhotoTransfer(target.name, 0)
+        part = target.with_name(target.name + ".part")
+        problem = CompanionError(f"{path}: not tried")
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(self.retry_wait_s)
             try:
-                written = self._download_file(
-                    f"/sessions/{session}/photos/{name}", target, resume_from=have
-                )
-                transfer.transferred_bytes = written
-                transfer.resumed = have > 0
-                if target.stat().st_size == expected:
-                    transfer.error = None
-                    return transfer
-                transfer.error = (
-                    f"size mismatch: got {target.stat().st_size}, expected {expected}"
-                )
+                want = self._get_json(f"{path}/check")
+                if target.exists():
+                    size = target.stat().st_size
+                    if size == want["bytes"] and _sha256(target) == want["sha256"]:
+                        transfer.skipped = transfer.transferred_bytes == 0
+                        return
+                    if size < want["bytes"] and not part.exists():
+                        os.replace(target, part)  # cut short by an older version of this
+                have = part.stat().st_size if part.exists() else 0
+                if have > want["bytes"]:
+                    part.unlink()
+                    have = 0
+                if have < want["bytes"]:
+                    transfer.resumed = transfer.resumed or have > 0
+                    transfer.transferred_bytes += self._download_file(
+                        path, part, resume_from=have
+                    )
+                    have = part.stat().st_size
+                elif not part.exists():
+                    part.touch()
+                if have < want["bytes"]:
+                    problem = _Damaged(f"{target.name}: only {have} of {want['bytes']} bytes")
+                    continue
+                if have == want["bytes"] and _sha256(part) == want["sha256"]:
+                    os.replace(part, target)
+                    return
+                part.unlink()  # the wrong bytes, so start again
+                problem = _Damaged(f"{target.name}: it arrived damaged")
             except CompanionError as error:
-                transfer.error = str(error)
+                if error.status is not None and error.status < 500:
+                    raise
+                problem = error
+            except OSError as error:
+                raise _Damaged(f"{target.name}: could not be saved: {error}") from error
+        raise problem
 
-            if attempt == attempts:
-                break
+    def _folder_for(self, session: str, root: Path) -> Path:
+        """Where this flight goes: never into another flight that has the same name.
 
-        return transfer
+        With no clock of its own, the Pi can give two flights the same name, for
+        instance after its card is replaced.
+        """
+        folder, number = root / session, 1
+        while not self._is_same_flight(session, folder):
+            number += 1
+            folder = root / f"{session}-{number}"
+        return folder
+
+    def _is_same_flight(self, session: str, folder: Path) -> bool:
+        pi = _session_path(session)
+        images = sorted((folder / "images").glob("*.jpg*"))[:1]
+        for local in (folder / "captures.jsonl", folder / "captures.jsonl.part", *images):
+            if not local.is_file() or not (size := local.stat().st_size):
+                continue
+            name = urllib.parse.quote(local.name.removesuffix(".part"), safe="")
+            path = f"{pi}/manifest" if local.parent == folder else f"{pi}/photos/{name}"
+            try:
+                # The log only ever grows, and a partial photo is the start of one.
+                start = self._get_json(f"{path}/check?first={size}")
+            except CompanionError as error:
+                if error.status != 404:
+                    raise
+                return False
+            return start["bytes"] >= size and start["sha256"] == _sha256(local)
+        return True
 
     def _download_file(self, path: str, target: Path, resume_from: int = 0) -> int:
         """Fetch a file, optionally resuming. Returns bytes written this call."""
@@ -401,9 +536,11 @@ class CompanionClient:
                             break
                         handle.write(chunk)
                         written += len(chunk)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 return written
-        except (urllib.error.URLError, socket.timeout, OSError) as error:
-            raise CompanionError(f"{path}: {error}") from error
+        except (OSError, http.client.HTTPException) as error:
+            raise _error(f"{path}: {error}", error) from error
 
     # -- plumbing ----------------------------------------------------------
 
@@ -415,8 +552,6 @@ class CompanionClient:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 return json.loads(response.read().decode())
         except urllib.error.HTTPError as error:
-            raise CompanionError(
-                _reason(error) or f"{request.full_url}: {error}"
-            ) from error
-        except (urllib.error.URLError, socket.timeout, OSError, ValueError) as error:
+            raise _error(_reason(error) or f"{request.full_url}: {error}", error) from error
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise CompanionError(f"{request.full_url}: {error}") from error

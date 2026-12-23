@@ -218,6 +218,22 @@ class ReconstructionError(RuntimeError):
     """The reconstruction exited non-zero."""
 
 
+def docker_problem() -> str | None:
+    """Why OpenDroneMap cannot run, or None. Never starts Docker itself."""
+    try:
+        check = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True, timeout=20,
+        )
+    except FileNotFoundError:
+        return "Docker is not installed, and reconstruction needs it"
+    except subprocess.TimeoutExpired:
+        return "Docker is not responding. It may still be starting; try again in a minute"
+    if check.returncode != 0:
+        return "Docker Desktop is not running. Start it, wait until it is ready, and try again"
+    return None
+
+
 def run_reconstruction(
     datasets_dir: str | Path,
     project_name: str,

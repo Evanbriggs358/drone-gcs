@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -65,21 +66,15 @@ class FakeClient(CompanionClient):
         home=None,
         boundary=None,
         ground_speed_ms=8.0,
+        fence_max_altitude_m=None,
     ) -> dict:
         if not self.healthy:
             raise CompanionError("upload failed")
         self.uploaded_speed = ground_speed_ms
         return self.upload_result
 
-    def arm(self, force: bool = False) -> dict:
-        if not self.healthy:
-            raise CompanionError("arm failed")
-        return {"armed": True, "accepted": True, "result": 0}
-
-    def disarm(self, force: bool = False) -> dict:
-        if not self.healthy:
-            raise CompanionError("disarm failed")
-        return {"armed": False, "accepted": True, "result": 0}
+    def set_mode(self, mode: str) -> dict:
+        return {"mode": mode, "confirmed": True, "current": mode, "detail": ""}
 
 
 def _make_manager(
@@ -258,40 +253,33 @@ class TestPreflight:
 
 # ---- /api/companion/mission ------------------------------------------------
 
-# ---- /api/companion/arm ---------------------------------------------------
+# ---- flight modes and arming -----------------------------------------------
 
 
-class TestArm:
-    def test_arm_not_connected_returns_503(self):
-        r = client.post("/api/companion/arm", json={"arm": True})
-        assert r.status_code == 503
+def test_a_mode_change_does_not_wait_for_a_reconnect(monkeypatch):
+    """One missed health check must not stop Land from being sent."""
+    sent = []
+    monkeypatch.setattr(_server_mod, "_manager", _make_manager(None, "http://pi:8001", True))
+    monkeypatch.setattr(CompanionClient, "set_mode", lambda self, mode: sent.append(
+        (self.base_url, mode)) or {"mode": mode, "confirmed": True})
+    assert client.post("/api/companion/mode", json={"mode": "LAND"}).json()["confirmed"]
+    assert sent == [("http://pi:8001", "LAND")]
 
-    def test_arm_success(self, monkeypatch):
-        fake = FakeClient()
-        mgr = _make_manager(fake)
-        monkeypatch.setattr(_server_mod, "_manager", mgr)
 
-        r = client.post("/api/companion/arm", json={"arm": True})
-        assert r.status_code == 200
-        assert r.json()["accepted"] is True
+def test_a_mode_change_needs_a_companion():
+    assert client.post("/api/companion/mode", json={"mode": "LAND"}).status_code == 503
 
-    def test_disarm_success(self, monkeypatch):
-        fake = FakeClient()
-        mgr = _make_manager(fake)
-        monkeypatch.setattr(_server_mod, "_manager", mgr)
 
-        r = client.post("/api/companion/arm", json={"arm": False})
-        assert r.status_code == 200
-        assert r.json()["accepted"] is True
-
-    def test_arm_companion_error_returns_502(self, monkeypatch):
-        fake = FakeClient()
-        fake.healthy = False
-        mgr = _make_manager(fake)
-        monkeypatch.setattr(_server_mod, "_manager", mgr)
-
-        r = client.post("/api/companion/arm", json={"arm": True})
-        assert r.status_code == 502
+@pytest.mark.parametrize("arm", [True, False])
+def test_there_is_no_way_to_arm_or_disarm(monkeypatch, arm):
+    monkeypatch.setattr(_server_mod, "_manager", _make_manager(FakeClient()))
+    reply = client.post("/api/companion/arm", json={"arm": arm, "force": True})
+    assert reply.status_code in (404, 405)
+    assert not hasattr(CompanionClient, "arm") and not hasattr(CompanionClient, "disarm")
+    static = Path(_server_mod.STATIC_DIR)
+    for page in ("index.html", "fly.js"):
+        text = (static / page).read_text(encoding="utf-8").lower()
+        assert "btn-fc-arm" not in text and "disarm" not in text
 
 
 MISSION_BODY = {

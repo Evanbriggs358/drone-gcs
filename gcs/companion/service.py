@@ -18,12 +18,14 @@ live status, never the imagery.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import shutil
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -33,7 +35,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from ..link.param_error import DOES_NOT_EXIST, parse_param_error
-from ..link.state import VehicleState, apply_message
+from ..link.state import VehicleState, apply_message, not_airborne_because
 from ..link.streams import AUTOPILOT, TelemetryRequester
 from .camera import Camera, open_camera
 from .camera_guard import CameraBusy, GuardedCamera
@@ -86,6 +88,26 @@ FIRST_HEARTBEAT_S = 10.0
 #: serial port, which has no DMA.
 REQUEST_WINDOW = 4
 
+#: How long to wait for the aircraft to report a new flight mode, and how often to
+#: repeat the command in case it was lost on the way.
+MODE_CONFIRM_S = 5.0
+MODE_RESEND_S = 1.0
+
+#: A flight button that takes longer than this to arrive is refused. The WiFi can hold
+#: one back, and by then the pilot may have pressed another or taken over.
+MODE_LATE_S = 3.0
+
+#: Names this run of the service, because its clock starts again with each one.
+CLOCK_ID = uuid.uuid4().hex
+
+
+def _clock() -> dict:
+    """This computer's own clock, which the ground station times its buttons by."""
+    return {"id": CLOCK_ID, "s": time.monotonic()}
+
+#: After a camera trigger, how long the camera is kept free for the next one.
+PREVIEW_QUIET_S = 10.0
+
 #: Reconnect if the aircraft says nothing for this long. Heartbeats come at 1 Hz.
 SILENT_LINK_S = 10.0
 
@@ -97,6 +119,24 @@ def _from_autopilot(heartbeat) -> bool:
         heartbeat.get_srcComponent() == AUTOPILOT
         and heartbeat.type != mavutil.mavlink.MAV_TYPE_GCS
     )
+
+
+def _one_write_at_a_time(link) -> None:
+    """Let a flight mode command go out while another thread is using the link.
+
+    Without this, two messages written at once could be mixed together on the wire.
+    """
+    lock, write = threading.Lock(), link.write
+
+    def locked_write(data):
+        with lock:
+            return write(data)
+
+    link.write = locked_write
+
+
+class ModeRefused(RuntimeError):
+    """This service will not send the mode change."""
 
 
 def _raise_link_closed() -> None:
@@ -153,6 +193,17 @@ class CaptureWorker:
         #: The aircraft itself said it does not have SIMULATOR_PARAM.
         self._says_real = False
         self._asked_if_simulator = float("-inf")
+        #: Counts mode commands, so an older one stops once a newer one is sent.
+        self._mode_commands = 0
+        self._mode_lock = threading.Lock()
+        #: When the newest button was pressed.
+        self._mode_pressed_s = float("-inf")
+        #: Commands sent and not yet answered, oldest first, as (when, command number).
+        self._mode_unanswered: list[tuple[float, int]] = []
+        #: The last answer, as (command number, accepted).
+        self._mode_answer: tuple[int, bool] = (0, False)
+        self._last_answer_msg = None
+        self._last_trigger_s = float("-inf")
         self.terrain = SrtmTileCache()
         self.telemetry = TelemetryRequester()
 
@@ -331,6 +382,7 @@ class CaptureWorker:
                 )
                 lost = self._find_lost_triggers(session, event)
                 self.photos.submit(session, event)  # first: this one is urgent
+                self._last_trigger_s = time.monotonic()
                 if lost:
                     self.photos.submit_lost(
                         session, lost,
@@ -349,8 +401,27 @@ class CaptureWorker:
             # By default pymavlink ignores a cleanly closed socket and spins on
             # it forever, so a restarted MAVLink router would never be noticed.
             link.handle_eof = _raise_link_closed
-            return link
-        return mavutil.mavlink_connection(FC_ENDPOINT, baud=FC_BAUD)
+        else:
+            link = mavutil.mavlink_connection(FC_ENDPOINT, baud=FC_BAUD)
+        _one_write_at_a_time(link)
+        # Also called for messages read by an upload, which the capture loop never sees.
+        link.message_hooks.append(self._hear)
+        return link
+
+    def _hear(self, link, msg) -> None:
+        """Keep up with what a flight button needs to know, whoever is reading the link."""
+        if msg.get_srcSystem() != link.target_system or msg.get_srcComponent() != AUTOPILOT:
+            return
+        kind = msg.get_type()
+        if kind in ("HEARTBEAT", "EXTENDED_SYS_STATE", "GLOBAL_POSITION_INT"):
+            apply_message(self.vehicle, msg)
+        elif kind == "COMMAND_ACK" and msg.command == _DO_SET_MODE:
+            if msg is self._last_answer_msg:
+                return  # the capture loop passes on what this has already seen
+            self._last_answer_msg = msg
+            if self._mode_unanswered:
+                _, command = self._mode_unanswered.pop(0)  # answered in the order sent
+                self._mode_answer = (command, msg.result == 0)  # MAV_RESULT_ACCEPTED
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -459,6 +530,98 @@ class CaptureWorker:
         ):
             self._says_real = True
         return True
+
+    def change_mode(self, name: str, pressed_s: float | None = None) -> dict:
+        """Send a flight mode, and report whether the aircraft says it is in it.
+
+        ``pressed_s`` is when the button was pressed, by this computer's clock.
+
+        Sent at once, whatever the camera or an upload is doing. The capture loop
+        keeps reading meanwhile, so no camera trigger is missed.
+        """
+        from pymavlink import mavutil
+
+        mavlink = mavutil.mavlink
+        started, sent = time.monotonic(), None
+        pressed_s = started if pressed_s is None else pressed_s
+        with self._mode_lock:
+            if started - pressed_s > MODE_LATE_S:
+                raise ModeRefused(
+                    f"{name} was not sent: it reached the Pi {started - pressed_s:.0f} s "
+                    "late. Press it again if you still want it"
+                )
+            if pressed_s < self._mode_pressed_s:
+                raise ModeRefused(f"{name} was not sent: a newer button came first")
+            self._mode_pressed_s = pressed_s
+            self._mode_commands += 1
+            command, before = self._mode_commands, self.vehicle.mode
+
+        def result(confirmed: bool, detail: str = "") -> dict:
+            return {"mode": name, "confirmed": confirmed,
+                    "current": self.vehicle.mode, "detail": detail}
+
+        while True:
+            now = time.monotonic()
+            heard = self.vehicle.last_heartbeat_s
+            answered, accepted = self._mode_answer[0] == command, self._mode_answer[1]
+            # Only a report that arrived after the command counts.
+            if sent is not None and heard is not None and heard > started:
+                if self.vehicle.mode == name:
+                    return result(True)
+                if answered and not accepted:
+                    return result(False, "the flight controller refused")
+                if self.vehicle.mode != before:
+                    return result(False, "something else changed the mode")
+            if command != self._mode_commands:
+                return result(False, "another button was pressed after this one")
+            if now - started > MODE_CONFIRM_S:
+                return result(False, "the flight controller did not report the new mode")
+            # Never again once accepted: the pilot may have changed it since, and the
+            # aircraft only reports its mode once a second.
+            if sent is None or (not answered and now - sent >= MODE_RESEND_S):
+                # Checked again before every send: it may have landed since.
+                if name == "AUTO" and (reason := not_airborne_because(self.vehicle)):
+                    if sent is not None:
+                        return result(False, reason)
+                    raise ModeRefused(
+                        f"AUTO was not sent: {reason}. In AUTO the drone could take off "
+                        "by itself. Launch from your RC transmitter"
+                    )
+                link = self._link
+                if link is None or not self.link_status.connected:
+                    raise RuntimeError("no link to the flight controller")
+                self._mode_unanswered = [
+                    s for s in self._mode_unanswered if now - s[0] < MODE_RESEND_S
+                ] + [(now, command)]
+                link.mav.command_long_send(
+                    link.target_system, AUTOPILOT, mavlink.MAV_CMD_DO_SET_MODE, 0,
+                    mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, _ALLOWED_MODES[name],
+                    0, 0, 0, 0, 0,
+                )
+                sent = time.monotonic()
+            time.sleep(0.02)
+
+    def is_recording(self, session: CaptureSession | None) -> bool:
+        """True while this session may still gain photos."""
+        if session is None:
+            return False
+        if session is not self.session:
+            return session.stats.pending > 0
+        # An automatic session can be left open after test shots on the bench.
+        return (
+            self.vehicle.armed
+            or not self.session_automatic
+            or session.stats.pending > 0
+            or time.monotonic() - self._last_trigger_s < PREVIEW_QUIET_S
+        )
+
+    def preview_blocked_because(self) -> str | None:
+        """Survey photos come first: a preview holds the camera."""
+        if self.vehicle.armed:
+            return "no preview while armed: the camera is kept for photos"
+        if self.is_recording(self.session) or self.is_recording(self.last_session):
+            return "no preview while photos are being taken"
+        return None
 
     def read_param(self, name: str, timeout_s: float = 3.0) -> float | None:
         """Ask the flight controller for one parameter. Reads only, never writes.
@@ -570,6 +733,8 @@ class CaptureWorker:
                 if from_autopilot:
                     if kind == "PARAM_VALUE":
                         self._params[msg.param_id.strip("\x00")] = msg.param_value
+                    elif kind == "COMMAND_ACK":
+                        self._hear(self._link, msg)
                     elif kind == "MISSION_COUNT" and msg.mission_type == 0:
                         self._mission_replies["count"] = msg
                     elif kind == "MISSION_ITEM_INT" and msg.mission_type == 0:
@@ -692,7 +857,7 @@ class MissionRequest(BaseModel):
     trigger_distance_m: float
     home: tuple[float, float] | None = None
 
-    #: The boundary as drawn, [latitude, longitude] pairs. Becomes the geofence
+    #: The fence as the map drew it, [latitude, longitude] pairs. Becomes the geofence
     #: exactly — not a hull of the waypoints — because a drawn boundary usually
     #: traces real obstacles.
     boundary: list[tuple[float, float]] | None = None
@@ -747,6 +912,7 @@ def health() -> dict:
     usage = shutil.disk_usage(PHOTO_ROOT if PHOTO_ROOT.exists() else Path.home())
     return {
         "service": "ok",
+        "clock": _clock(),
         "camera": type(worker.camera).__name__,
         **_what_is_real(),
         "fc_endpoint": FC_ENDPOINT,
@@ -760,12 +926,9 @@ def health() -> dict:
 
 @app.get("/preview")
 def camera_preview() -> Response:
-    """A single low-res JPEG frame from the camera. Not while armed.
-
-    A preview holds the camera, which would cost survey photos.
-    """
-    if worker.vehicle.armed:
-        raise HTTPException(503, "no preview while armed: the camera is kept for photos")
+    """A single low-res JPEG frame from the camera. Never while it is needed."""
+    if reason := worker.preview_blocked_because():
+        raise HTTPException(503, reason)
     try:
         jpeg = worker.guard.capture_preview_bytes()
         return Response(content=jpeg, media_type="image/jpeg",
@@ -782,6 +945,7 @@ def status() -> dict:
     vehicle = worker.vehicle
     return {
         **_what_is_real(),
+        "clock": _clock(),
         "link": asdict(worker.link_status),
         "camera": worker.guard.status(),
         "vehicle": {
@@ -1197,86 +1361,43 @@ def _set_failsafes(ground_speed_ms: float) -> dict:
     return {"set": True, "unconfirmed": unconfirmed}
 
 
+_DO_SET_MODE = 176  # MAV_CMD_DO_SET_MODE
 _ALLOWED_MODES = {"AUTO": 3, "LOITER": 5, "RTL": 6, "LAND": 9, "BRAKE": 17}
 
 
 class ModeRequest(BaseModel):
     mode: str
-
-
-class ArmRequest(BaseModel):
-    arm: bool
-    force: bool = False
+    #: When the button was pressed, by the clock in /status, and that clock's id.
+    pressed_s: float
+    clock: str
 
 
 @app.post("/mode")
 def set_mode(request: ModeRequest) -> dict:
     """Switch the flight controller to a different flight mode.
 
-    Only a short allowlist: AUTO to resume the mission, LOITER to pause,
-    RTL to come home, LAND to put it down now, BRAKE to stop in place.
+    Only a short allowlist: LOITER to pause, RTL to come home, LAND to put it down
+    now, BRAKE to stop in place, and AUTO to resume, but only in the air.
+    "confirmed" is true only once the aircraft itself reports the new mode.
     """
     name = request.mode.upper()
     if name not in _ALLOWED_MODES:
         raise HTTPException(400, f"mode must be one of {sorted(_ALLOWED_MODES)}")
-
-    mode_id = _ALLOWED_MODES[name]
-
+    if request.clock != CLOCK_ID:
+        raise HTTPException(412, "the Pi's service has restarted. Press the button again")
     try:
-        with worker.exclusive_link() as link:
-            from pymavlink import mavutil
-
-            link.mav.set_mode_send(
-                link.target_system,
-                mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                mode_id,
-            )
-
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                msg = link.recv_match(type="HEARTBEAT", blocking=True, timeout=1.0)
-                if msg and msg.custom_mode == mode_id:
-                    return {"mode": name, "confirmed": True}
-
-            return {"mode": name, "confirmed": False}
-    except (RuntimeError, TimeoutError) as error:
+        return worker.change_mode(name, request.pressed_s)
+    except ModeRefused as error:
+        raise HTTPException(409, str(error))
+    except Exception as error:  # noqa: BLE001 — the link can fail in many ways
         raise HTTPException(502, f"mode change failed: {error}")
 
 
 @app.post("/arm")
-def arm_disarm(request: ArmRequest) -> dict:
-    """Arm or disarm the motors via MAV_CMD_COMPONENT_ARM_DISARM."""
-    try:
-        with worker.exclusive_link() as link:
-            from pymavlink import mavutil
-
-            param2 = 21196.0 if (request.force and not request.arm) else 0.0
-
-            link.mav.command_long_send(
-                link.target_system,
-                link.target_component,
-                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
-                0,
-                1.0 if request.arm else 0.0,
-                param2,
-                0, 0, 0, 0, 0,
-            )
-
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                msg = link.recv_match(type="COMMAND_ACK", blocking=True, timeout=1.0)
-                if msg and msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
-                    accepted = msg.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
-                    return {
-                        "armed": request.arm if accepted else not request.arm,
-                        "accepted": accepted,
-                        "result": msg.result,
-                    }
-
-            return {"armed": not request.arm, "accepted": False,
-                    "detail": "no acknowledgment from the flight controller"}
-    except (RuntimeError, TimeoutError) as error:
-        raise HTTPException(502, f"arm/disarm failed: {error}")
+def arm_refused() -> None:
+    """Always refused. Arming belongs on the transmitter, in the pilot's hands, and a
+    disarm sent in flight would drop the aircraft."""
+    raise HTTPException(403, "Arm and disarm from your RC transmitter. This is switched off")
 
 
 @app.get("/sessions")
@@ -1284,6 +1405,8 @@ def list_sessions() -> list[dict]:
     if not PHOTO_ROOT.is_dir():
         return []
     sessions = []
+    recording = {s.directory.name for s in (worker.session, worker.last_session)
+                 if worker.is_recording(s)}
     folders = [(d, load_info(d)) for d in PHOTO_ROOT.iterdir() if d.is_dir()]
     # Newest first, by our own count: the Pi's clock can be wrong.
     folders.sort(key=lambda f: (f[1].number if f[1] else 0, f[0].name), reverse=True)
@@ -1294,8 +1417,8 @@ def list_sessions() -> list[dict]:
             "name": directory.name,
             "photos": len(photos),
             "bytes": sum(p.stat().st_size for p in photos),
-            "active": worker.session is not None
-            and worker.session.directory.name == directory.name,
+            "log": (directory / "captures.jsonl").is_file(),
+            "active": directory.name in recording,
             "flight": info.flight if info else directory.name,
             "part": info.part if info else 1,
         })
@@ -1314,30 +1437,67 @@ def list_photos(name: str) -> list[dict]:
     ]
 
 
+def _check(path: Path, first: int | None) -> dict:
+    """A file's size, and a checksum of all of it or of its first bytes."""
+    digest, left = hashlib.sha256(), path.stat().st_size if first is None else first
+    with path.open("rb") as handle:
+        while left > 0 and (chunk := handle.read(min(left, 1024 * 1024))):
+            digest.update(chunk)
+            left -= len(chunk)
+    return {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
+
+
+@app.get("/sessions/{name}/photos/{filename}/check")
+def check_photo_file(name: str, filename: str, first: int | None = None) -> dict:
+    return _check(_photo_path(name, filename), first)
+
+
+@app.get("/sessions/{name}/manifest/check")
+def check_manifest(name: str, first: int | None = None) -> dict:
+    return _check(_manifest_path(name), first)
+
+
+@app.get("/sessions/{name}/plan/check")
+def check_plan(name: str, first: int | None = None) -> dict:
+    return _check(_plan_path(name), first)
+
+
 @app.get("/sessions/{name}/photos/{filename}")
 def get_photo(name: str, filename: str) -> FileResponse:
+    return FileResponse(_photo_path(name, filename))
+
+
+def _photo_path(name: str, filename: str) -> Path:
     path = (_session_dir(name) / "images" / filename).resolve()
     if not str(path).startswith(str(_session_dir(name).resolve())):
         raise HTTPException(400, "path escapes the session directory")
     if not path.is_file():
         raise HTTPException(404, "no such photo")
-    return FileResponse(path)
+    return path
 
 
 @app.get("/sessions/{name}/manifest")
 def get_manifest(name: str) -> FileResponse:
+    return FileResponse(_manifest_path(name), media_type="application/x-ndjson")
+
+
+def _manifest_path(name: str) -> Path:
     path = _session_dir(name) / "captures.jsonl"
     if not path.is_file():
         raise HTTPException(404, "no manifest for this session")
-    return FileResponse(path, media_type="application/x-ndjson")
+    return path
 
 
 @app.get("/sessions/{name}/plan")
 def get_plan(name: str) -> FileResponse:
+    return FileResponse(_plan_path(name), media_type="application/json")
+
+
+def _plan_path(name: str) -> Path:
     path = _session_dir(name) / "plan.json"
     if not path.is_file():
         raise HTTPException(404, "no survey plan for this session")
-    return FileResponse(path, media_type="application/json")
+    return path
 
 
 def _session_dir(name: str) -> Path:

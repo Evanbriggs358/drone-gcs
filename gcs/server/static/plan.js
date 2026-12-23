@@ -87,6 +87,7 @@
       marker.on("drag", (event) => {
         const { lat, lng } = event.target.getLatLng();
         state.vertices[index] = [lat, lng];
+        invalidatePlan();
         // Only the outline follows the cursor. Re-planning the whole grid on
         // every drag frame would stutter on a large survey, so that waits for
         // the drag to finish.
@@ -197,11 +198,25 @@
 
   // -- planning -----------------------------------------------------------
 
+  /* From the moment anything changes until the new plan is on the map there is no plan
+   * to upload, so an old one can never be sent with new settings, or the reverse. */
+  function invalidatePlan() {
+    clearTimeout(state.pending);
+    state.request = (state.request || 0) + 1;  // ignore any reply still on its way
+    setCurrentPlan(null);
+  }
+
+  function setCurrentPlan(plan) {
+    if (!window.planner) return;  // still starting up
+    window.planner.lastPlan = plan;
+    document.dispatchEvent(new Event("planchange"));
+  }
+
   function replan() {
+    invalidatePlan();
     if (state.vertices.length < 3) {
       clearPlan();
       state.lastPlan = null;
-      if (window.planner) window.planner.lastPlan = null;
       document.getElementById("plan-stats").className = "plan-stats muted";
       document.getElementById("plan-stats").textContent =
         "Draw an area to see the flight plan.";
@@ -211,13 +226,12 @@
     }
 
     // Sliders fire continuously; only the last request matters.
-    clearTimeout(state.pending);
     state.pending = setTimeout(sendPlan, 120);
   }
 
-  async function sendPlan() {
-    const body = {
-      polygon: state.vertices,
+  function currentRequest() {
+    return {
+      polygon: state.vertices.map((point) => [point[0], point[1]]),
       altitude_m: Number(inputs.altitude.value),
       ground_speed_ms: Number(inputs.speed.value),
       front_overlap: Number(inputs.front.value) / 100,
@@ -230,6 +244,11 @@
       measured_hover_min: inputs.hover.value ? Number(inputs.hover.value) : null,
       keep_inside: inputs.keepInside.checked,
     };
+  }
+
+  async function sendPlan() {
+    const body = currentRequest();
+    const request = state.request;
 
     let plan;
     if (typeof Planner !== "undefined") {
@@ -245,13 +264,17 @@
         if (!response.ok) throw new Error(await response.text());
         plan = await response.json();
       } catch (error) {
+        if (request !== state.request) return;
+        clearPlan();
+        state.lastPlan = null;
         document.getElementById("plan-stats").textContent = "Could not build a plan.";
         return;
       }
     }
 
+    if (request !== state.request) return;  // something changed in the meantime
+    plan.request = body;
     state.lastPlan = plan;
-    window.planner.lastPlan = plan;   // the fly panel uploads whatever is shown
 
     if (inputs.autoHeading.checked && plan.stats.resolved_heading_deg != null) {
       inputs.heading.value = plan.stats.resolved_heading_deg;
@@ -264,6 +287,7 @@
     var stepPlan = document.getElementById("step-plan");
     if (stepPlan) stepPlan.open = true;
     updateSteps();
+    setCurrentPlan(plan);  // only now that the map shows it
   }
 
   function clearPlan() {
@@ -693,7 +717,7 @@
 
   // The fly panel needs the map and the current plan; the rest is exposed for
   // debugging from the browser console.
-  window.planner = { map, state, replan, lastPlan: null, updateSteps };
+  window.planner = { map, state, replan, currentRequest, lastPlan: null, updateSteps };
   updateSteps();
   updateCoverage(null);
 })();

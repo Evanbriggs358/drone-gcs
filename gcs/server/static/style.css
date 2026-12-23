@@ -492,8 +492,6 @@ button.full { width: 100%; margin-top: 8px; }
 .fc-btn.resume { border-color: var(--good); color: var(--good); }
 .fc-btn.rtl    { border-color: var(--accent); color: var(--accent); }
 .fc-btn.land   { border-color: var(--bad); color: var(--bad); }
-.fc-btn.arm    { border-color: var(--good); color: var(--good); }
-.fc-btn.disarm { border-color: var(--bad); color: var(--bad); }
 .fc-btn.active-mode {
   background: color-mix(in srgb, currentColor 18%, var(--panel-2));
   font-weight: 700;
@@ -507,7 +505,7 @@ button.full { width: 100%; margin-top: 8px; }
   overflow: hidden;
   background: var(--bg);
 }
-.camera-preview.hidden { display: none; }
+.camera-preview.hidden, .camera-preview img.hidden { display: none; }
 .camera-preview img {
   display: block;
   width: 100%;

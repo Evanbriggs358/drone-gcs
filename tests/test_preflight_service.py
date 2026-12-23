@@ -56,6 +56,7 @@ class Aircraft:
 
     def __init__(self, mission=(), lose=0, simulator=False, silent=False, **settings):
         self.mav, self.target_system = self, 0
+        self.message_hooks = []
         self.settings = {**SETTINGS, **settings}
         if simulator:
             self.settings["SIM_SPEEDUP"] = 1

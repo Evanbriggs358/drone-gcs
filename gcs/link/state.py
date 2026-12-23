@@ -23,6 +23,15 @@ _ARMED_FLAG = 0b1000_0000
 _NON_VEHICLE_TYPES = frozenset({5, 6, 18, 26, 27})
 
 
+#: MAV_LANDED_STATE. Anything else means airborne: flying, taking off or landing.
+LANDED_UNKNOWN, LANDED_ON_GROUND = 0, 1
+
+#: Reports older than this say nothing about now.
+FRESH_S = 3.0
+#: Height that counts as flying. Above the drift of a barometer on the ground.
+AIRBORNE_ALT_M = 2.0
+
+
 class GpsFix(IntEnum):
     NO_GPS = 0
     NO_FIX = 1
@@ -89,6 +98,10 @@ class VehicleState:
     lon: float | None = None
     #: Altitude above the launch point. This is what missions and the HUD use.
     relative_alt_m: float | None = None
+    #: When the position last arrived, and whether the aircraft says it has landed.
+    position_s: float | None = None
+    landed_state: int = LANDED_UNKNOWN
+    landed_state_s: float | None = None
     #: Altitude above mean sea level.
     amsl_alt_m: float | None = None
     heading_deg: float | None = None
@@ -168,6 +181,31 @@ class VehicleState:
         return (time.monotonic() if now is None else now) - self.last_heartbeat_s
 
 
+def not_airborne_because(state: VehicleState, now: float | None = None) -> str | None:
+    """Why the aircraft cannot be taken to be flying, or None if it clearly is.
+
+    Anything unknown or out of date counts as not flying.
+    """
+    now = time.monotonic() if now is None else now
+
+    def stale(when: float | None) -> bool:
+        return when is None or now - when > FRESH_S
+
+    if stale(state.last_heartbeat_s):
+        return "nothing has been heard from it recently"
+    if not state.armed:
+        return "it is not armed"
+    if stale(state.landed_state_s) or state.landed_state == LANDED_UNKNOWN:
+        return "it has not said whether it is in the air"
+    if state.landed_state == LANDED_ON_GROUND:
+        return "it is on the ground"
+    if stale(state.position_s) or state.relative_alt_m is None:
+        return "its height is not known"
+    if state.relative_alt_m < AIRBORNE_ALT_M:
+        return f"it is only {state.relative_alt_m:.1f} m above where it was armed"
+    return None
+
+
 def apply_message(state: VehicleState, msg) -> VehicleState:
     """Fold one MAVLink message into ``state``, mutating and returning it.
 
@@ -193,8 +231,13 @@ def apply_message(state: VehicleState, msg) -> VehicleState:
         state.lon = msg.lon / 1e7
         state.amsl_alt_m = msg.alt / 1000.0
         state.relative_alt_m = msg.relative_alt / 1000.0
+        state.position_s = time.monotonic()
         # hdg is centidegrees; 65535 means "unknown".
         state.heading_deg = None if msg.hdg == 65535 else msg.hdg / 100.0
+
+    elif kind == "EXTENDED_SYS_STATE":
+        state.landed_state = msg.landed_state
+        state.landed_state_s = time.monotonic()
 
     elif kind == "GPS_RAW_INT":
         state.gps_fix = GpsFix(msg.fix_type) if msg.fix_type in _FIX_VALUES else GpsFix.NO_GPS

@@ -65,6 +65,7 @@
         `flight controller ${h.link.connected ? "up" : "DOWN"}.`,
         h.link.connected ? "good" : "warn"
       );
+      el("camera-preview-container").classList.remove("hidden");
       startPolling();
     } catch (error) {
       setLink(String(error.message || error), "bad");
@@ -86,12 +87,14 @@
     el("telemetry").classList.add("skeleton");
     renderSkeleton();
     el("preflight").innerHTML = "";
-    el("btn-upload").disabled = true;
+    fly.checkedPlan = null;
+    updateUpload();
     el("diag-link").innerHTML = '<span class="muted">No data yet</span>';
     el("diag-log").innerHTML = "";
     el("flight-controls").classList.add("hidden");
     stopPreview();
     el("camera-preview-container").classList.add("hidden");
+    showMode(null);
     fly.seenMessages = 0;
     clearAircraft();
   });
@@ -172,7 +175,7 @@
     showCamera(data.camera);
     updateDiagnostics(data);
     updateAircraft(data.vehicle);
-    updateFlightControls(data.vehicle.mode, data.vehicle.armed);
+    updateFlightControls(data.vehicle.mode);
   }
 
   function showStale(detail, reconnecting) {
@@ -332,7 +335,12 @@
 
   // -- flight controls ----------------------------------------------------
 
-  async function sendMode(mode) {
+  let latestMode = 0;
+
+  async function sendMode(mode, label) {
+    const thisOne = ++latestMode;
+    let result;
+    showMode({ tone: "warn", text: `${label} sent. Waiting for the drone…` });
     try {
       const response = await fetch("api/companion/mode", {
         method: "POST",
@@ -340,52 +348,29 @@
         body: JSON.stringify({ mode }),
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "mode change failed");
-      toast(data.confirmed ? mode + " confirmed" : mode + " sent (unconfirmed)", data.confirmed ? "good" : "warn");
+      if (!response.ok) throw new Error(data.detail || "it could not be sent");
+      result = Rules.modeMessage(label, data);
     } catch (error) {
-      toast("Mode change failed: " + (error.message || error), "bad");
+      result = { tone: "bad", text: `${label} FAILED: ${error.message || error}` };
     }
+    if (thisOne !== latestMode) return;  // a newer button has taken over
+    showMode(result);
+    toast(result.text, result.tone);
   }
 
-  el("btn-fc-pause").addEventListener("click", () => sendMode("LOITER"));
-  el("btn-fc-resume").addEventListener("click", () => sendMode("AUTO"));
-  el("btn-fc-rtl").addEventListener("click", () => sendMode("RTL"));
-  el("btn-fc-land").addEventListener("click", () => sendMode("LAND"));
+  // Stays on screen, unlike a toast: a landing that did not start must not be missed.
+  function showMode(message) {
+    const node = el("mode-result");
+    node.textContent = message ? message.text : "";
+    node.className = `link-status ${message ? message.tone : ""}`;
+  }
 
-  el("btn-fc-arm").addEventListener("click", async () => {
-    if (!confirm("Arm the motors? Propellers will spin.\n\nStand clear of the aircraft.")) return;
-    try {
-      const response = await fetch("api/companion/arm", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ arm: true }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "arm failed");
-      toast(data.accepted ? "Armed" : "Arm rejected — check pre-arm", data.accepted ? "good" : "warn");
-    } catch (error) {
-      toast("Arm failed: " + (error.message || error), "bad");
-    }
-  });
+  el("btn-fc-pause").addEventListener("click", () => sendMode("LOITER", "Pause"));
+  el("btn-fc-resume").addEventListener("click", () => sendMode("AUTO", "Resume"));
+  el("btn-fc-rtl").addEventListener("click", () => sendMode("RTL", "Return"));
+  el("btn-fc-land").addEventListener("click", () => sendMode("LAND", "Land"));
 
-  el("btn-fc-disarm").addEventListener("click", async () => {
-    if (!confirm("Disarm the motors?\n\nIf the aircraft is airborne, it WILL FALL.")) return;
-    if (!confirm("CONFIRM DISARM\n\nThis immediately cuts all motor power.\nAre you absolutely sure?")) return;
-    try {
-      const response = await fetch("api/companion/arm", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ arm: false }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "disarm failed");
-      toast(data.accepted ? "Disarmed" : "Disarm rejected", data.accepted ? "good" : "warn");
-    } catch (error) {
-      toast("Disarm failed: " + (error.message || error), "bad");
-    }
-  });
-
-  function updateFlightControls(mode, armed) {
+  function updateFlightControls(mode) {
     var panel = el("flight-controls");
     if (!fly.connected) { panel.classList.add("hidden"); return; }
     panel.classList.remove("hidden");
@@ -394,67 +379,74 @@
     document.querySelectorAll(".fc-btn.pause,.fc-btn.resume,.fc-btn.rtl,.fc-btn.land").forEach(function (btn) { btn.classList.remove("active-mode"); });
     var active = map[mode];
     if (active) el(active).classList.add("active-mode");
-
-    el("btn-fc-arm").classList.toggle("active-mode", !!armed);
-    el("btn-fc-disarm").classList.toggle("active-mode", !armed);
   }
 
   // -- camera preview -----------------------------------------------------
 
-  var previewTimer = null;
+  let preview = 0;  // counts up, so a frame asked for before Stop is ignored
 
   el("btn-preview-start").addEventListener("click", function () {
-    el("camera-preview-container").classList.remove("hidden");
     el("btn-preview-start").classList.add("hidden");
     el("btn-preview-stop").classList.remove("hidden");
-    pollPreview();
-    previewTimer = setInterval(pollPreview, 1000);
+    pollPreview(++preview);
   });
 
   el("btn-preview-stop").addEventListener("click", stopPreview);
 
   function stopPreview() {
-    if (previewTimer) clearInterval(previewTimer);
-    previewTimer = null;
+    preview++;
     el("btn-preview-stop").classList.add("hidden");
     el("btn-preview-start").classList.remove("hidden");
+    el("camera-preview").classList.add("hidden");
+    el("preview-message").textContent = "";
   }
 
-  function pollPreview() {
-    el("camera-preview").src = "api/companion/preview?" + Date.now();
+  // One frame at a time. Asking again before the last one arrived would pile requests
+  // up on a slow link, and could hold up Pause, Return and Land.
+  async function pollPreview(run) {
+    let picture = null, message = "";
+    try {
+      const response = await fetch("api/companion/preview", { cache: "no-store" });
+      if (response.ok) picture = await response.blob();
+      else message = (await response.json()).detail || "No preview.";
+    } catch {
+      message = "No preview: could not reach the server.";
+    }
+    if (run !== preview) return;
+
+    const image = el("camera-preview");
+    if (picture) {
+      const old = image.src;
+      image.src = URL.createObjectURL(picture);
+      if (old) URL.revokeObjectURL(old);
+    }
+    image.classList.toggle("hidden", !picture);
+    el("preview-message").textContent = message;
+    setTimeout(() => { if (run === preview) pollPreview(run); }, 1000);
   }
 
   // -- pre-flight ---------------------------------------------------------
 
   el("btn-preflight").addEventListener("click", runPreflight);
 
-  // One description of the survey, so the check compares with what is uploaded.
-  function missionBody(plan) {
-    return plan && {
-      waypoints: plan.waypoints,
-      altitude_m: Number(document.getElementById("in-altitude").value),
-      trigger_distance_m: plan.stats.photo_spacing_m,
-      ground_speed_ms: Number(document.getElementById("in-speed").value),
-      home: plan.waypoints[0],
-      boundary: window.planner.state.vertices,
-    };
-  }
-
   let latestCheck = 0;
 
   async function runPreflight() {
     const thisCheck = ++latestCheck;
+    fly.everChecked = true;
     const plan = window.planner.lastPlan;
     const photos = plan ? plan.stats.photo_count : 0;
     const panel = el("preflight");
     panel.innerHTML = '<p class="muted">Checking…</p>';
+    fly.checkedPlan = null;
+    updateUpload();
 
     let report;
     try {
       const response = await fetch("api/companion/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan: missionBody(plan), estimated_photos: photos }),
+        body: JSON.stringify({ plan: Rules.missionFrom(plan), estimated_photos: photos }),
       });
       report = await response.json();
       if (thisCheck !== latestCheck) return;  // a newer check has replaced this one
@@ -462,7 +454,6 @@
     } catch (error) {
       if (thisCheck !== latestCheck) return;
       panel.innerHTML = `<p class="check bad">${error.message || error}</p>`;
-      el("btn-upload").disabled = true;
       return;
     }
 
@@ -482,31 +473,66 @@
     // Upload is gated on the plan existing, not on the checklist passing: a
     // mission can legitimately be loaded before GPS has settled. Arming is what
     // the checklist actually guards, and that happens on the aircraft.
-    el("btn-upload").disabled = !plan;
+    fly.checkedPlan = plan;
+    updateUpload();
   }
+
+  function uploadProblem() {
+    return Rules.uploadProblem(
+      window.planner.lastPlan, window.planner.currentRequest(), fly.checkedPlan
+    );
+  }
+
+  function updateUpload() {
+    el("btn-upload").disabled = !!uploadProblem();
+  }
+
+  // Anything that changes the plan means checking again before it can be uploaded.
+  document.addEventListener("planchange", () => {
+    fly.checkedPlan = null;
+    latestCheck++;  // a check still running was about the old plan
+    updateUpload();
+    if (!fly.everChecked) return;
+    el("preflight").innerHTML = '<p class="check warn"><b>The plan has changed</b><span>' +
+      "Look at the new plan on the map, then run the pre-flight checks again. " +
+      "Upload is off until then.</span></p>";
+    el("upload-result").innerHTML = "";
+    if (window.planner.flyState) window.planner.flyState.missionUploaded = false;
+    window.planner.updateSteps();
+  });
 
   // -- mission upload -----------------------------------------------------
 
   el("btn-upload").addEventListener("click", async () => {
     const plan = window.planner.lastPlan;
-    if (!plan) return;
-
     const result = el("upload-result");
+    const problem = uploadProblem();
+    if (problem) {
+      updateUpload();
+      result.innerHTML = `<p class="check bad"><b>Not uploaded</b><span>${problem}</span></p>`;
+      return;
+    }
+    const mission = Rules.missionFrom(plan);
     result.innerHTML = '<p class="muted">Uploading and verifying…</p>';
 
     try {
       const response = await fetch("api/companion/mission", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(missionBody(plan)),
+        body: JSON.stringify(mission),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "upload failed");
+      if (window.planner.lastPlan !== plan) {
+        result.innerHTML = `<p class="check bad"><b>The plan changed during the upload</b>
+          <span>The drone holds the earlier one. Check and upload again.</span></p>`;
+        return;
+      }
 
       const fence = data.fence
         ? data.fence.enabled
           ? `<p class="check good"><b>Geofence active</b><span>${data.fence.vertices}
-             vertices, ${data.fence.margin_m} m beyond the flight path, ceiling
+             corners, exactly as drawn on the map, ceiling
              ${data.fence.max_altitude_m} m. The autopilot enforces this itself —
              no link required.</span></p>`
           : `<p class="check warn"><b>Fence stored but not fully enabled</b>
@@ -529,8 +555,8 @@
          Check RTL_SPEED_MS before flying.</span></p>`);
 
       result.innerHTML = `<p class="check good"><b>Mission uploaded</b>
-        <span>${data.items} items, verified by readback. Camera every
-        ${data.trigger_distance_m} m, flying at ${data.ground_speed_ms} m/s.</span></p>`
+        <span>${data.items} items, verified by readback. At ${mission.altitude_m} m, camera
+        every ${data.trigger_distance_m} m, flying at ${data.ground_speed_ms} m/s.</span></p>`
         + speed + fence;
       if (window.planner) {
         window.planner.flyState = window.planner.flyState || {};
@@ -548,17 +574,16 @@
   el("btn-offload").addEventListener("click", async () => {
     if (!fly.connected) { toast("Connect to the companion first.", "warn"); return; }
 
-    let sessions;
     try {
       const r = await fetch("api/companion/status");
       const status = await r.json();
       if (!status.connected) { toast("Companion not connected.", "warn"); return; }
     } catch { toast("Could not reach the server.", "bad"); return; }
 
-    const sessionName = prompt("Session name to offload (leave blank for latest):");
+    const sessionName = prompt("Flight to download (leave blank for the latest):");
     if (sessionName === null) return;
 
-    const body = { session: sessionName || "latest" };
+    const body = { session: sessionName.trim() };
     const panel = el("offload-status");
     panel.innerHTML = '<span>Starting offload&hellip;</span>';
     el("btn-offload").disabled = true;
