@@ -174,6 +174,8 @@ Set these in Mission Planner, with Evan's approval:
 | `AUTO_OPTIONS` | 2 | Lets AUTO take off without raising the throttle |
 | `CAM_AUTO_ONLY` | 1 for surveys, **0 for the walk test** | Stops distance triggers outside AUTO, so an early RTL does not keep taking photos. Defaults to 0. Pre-flight warns if it is not 1 |
 | `RTL_ALT_M` | Above the tallest obstacle, below the fence ceiling | Defaults to 15 m. Called `RTL_ALT`, in cm, before 4.7 |
+| `FLTMODE1..6` | One switch position on 3 (Auto) and one on 5 (Loiter) | The survey is started, and stopped by hand, from the transmitter. The simulator has these by default; check the real one |
+| `BATT_MONITOR` | The type that matches the power sensor. Not 0 | Without it there is no battery reading and no low-battery return. The simulator has it by default; check the real one |
 
 ArduCopter 4.7 renamed many parameters and changed units from cm to m. Check names against
 4.7 docs, and read every write back.
