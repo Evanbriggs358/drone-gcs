@@ -330,6 +330,18 @@ class TestMission:
         assert r.status_code == 200
         assert r.json()["accepted"] is True
 
+    def test_the_reason_for_a_refused_upload_reaches_the_page(self, monkeypatch):
+        fake = FakeClient()
+        monkeypatch.setattr(_server_mod, "_manager", _make_manager(fake))
+
+        def refuse(*_):
+            raise CompanionError("Nothing was uploaded: the drone is armed")
+
+        monkeypatch.setattr(fake, "upload_mission", refuse)
+        r = client.post("/api/companion/mission", json=MISSION_BODY)
+        assert r.status_code == 502
+        assert r.json()["detail"] == "Nothing was uploaded: the drone is armed"
+
     def test_planned_speed_reaches_the_companion(self, monkeypatch):
         fake = FakeClient()
         monkeypatch.setattr(_server_mod, "_manager", _make_manager(fake))

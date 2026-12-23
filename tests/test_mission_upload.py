@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from contextlib import contextmanager
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -31,14 +31,23 @@ class FlightController:
 
     def __init__(self, store_speed_as=None):
         self.mav = self
+        self.vehicle = SimpleNamespace(
+            cells=6, armed=False, last_heartbeat_s=time.monotonic())
         self.store_speed_as = store_speed_as
         self.mission, self.count, self.inbox = {}, 0, []
+        self.written = 0
+        self.on_write = lambda count: None
         self.params = {"WP_SPD": 10.0, "WP_ACC": 2.5, "RTL_ALT_M": 15.0, "RTL_SPEED_MS": 0.0,
                        "FS_THR_ENABLE": 1, "FS_GCS_ENABLE": 0, "FS_EKF_ACTION": 1,
                        "BATT_FS_LOW_ACT": 0, "BATT_FS_CRT_ACT": 0, "BATT_LOW_VOLT": 10.5,
                        "BATT_CRT_VOLT": 0}
 
+    def _wrote(self):
+        self.written += 1
+        self.on_write(self.written)
+
     def mission_count_send(self, _sys, _comp, count, _type):
+        self._wrote()
         self.count = count
         self.inbox.append(Msg(kind="MISSION_REQUEST", seq=0))
 
@@ -62,6 +71,7 @@ class FlightController:
         pass
 
     def param_set_send(self, _s, _c, name, value, _type):
+        self._wrote()
         name = name.decode()
         if name in self.params:  # names this firmware does not have get no answer
             self.params[name] = value
@@ -84,12 +94,9 @@ class FlightController:
 @pytest.fixture()
 def upload(tmp_path, monkeypatch):
     def send(fc, **changes):
-        @contextmanager
-        def link():
-            yield fc
-
-        worker = SimpleNamespace(exclusive_link=link, vehicle=SimpleNamespace(cells=6),
-                                 survey_plan=None)
+        worker = _svc.CaptureWorker(camera=None)
+        worker._link, worker.link_status.connected = fc, True
+        worker.vehicle = fc.vehicle
         monkeypatch.setattr(_svc, "worker", worker)
         monkeypatch.setattr(_svc, "PHOTO_ROOT", tmp_path)
         # Names this firmware lacks would each wait 4 s for an answer.
@@ -155,3 +162,62 @@ def test_no_mission_is_left_on_the_aircraft_if_its_fence_fails(upload):
     tiny = [[47.6, -122.3], [47.6001, -122.3], [47.6001, -122.3001]]
     assert upload(fc, fence=True, boundary=tiny).status_code == 422
     assert fc.mission == {}
+
+
+# -- never while armed ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("fence", [True, False])
+def test_nothing_is_written_to_an_armed_aircraft(upload, fence):
+    fc = FlightController()
+    fc.vehicle.armed = True
+    r = upload(fc, fence=fence)
+    assert r.status_code == 409
+    assert r.json()["detail"] == (
+        "Nothing was uploaded: the drone is armed. Land, disarm, then upload again")
+    assert fc.written == 0
+
+
+@pytest.mark.parametrize("heard", [None, 0.0], ids=["never", "long ago"])
+def test_nothing_is_written_if_it_might_be_armed(upload, heard):
+    fc = FlightController()
+    fc.vehicle.last_heartbeat_s = heard
+    r = upload(fc)
+    assert r.status_code == 409 and "whether it is armed" in r.json()["detail"]
+    assert fc.written == 0
+
+
+@pytest.mark.parametrize("last_write", [1, 2, 3, 6])
+def test_arming_during_an_upload_stops_it(upload, last_write):
+    """1 is the mission itself; the rest are settings, one at a time."""
+    fc = FlightController()
+
+    def arm(count):
+        fc.vehicle.armed = count >= last_write
+
+    fc.on_write = arm
+    r = upload(fc)
+    assert r.status_code == 409 and "Do not fly it" in r.json()["detail"]
+    assert fc.written == last_write
+
+
+def test_a_fence_is_not_followed_by_a_mission_if_armed_meanwhile(upload):
+    fc = FlightController()
+    square = [[47.599, -122.302], [47.602, -122.302], [47.602, -122.299], [47.599, -122.299]]
+    fc.on_write = lambda count: setattr(fc.vehicle, "armed", True)
+    assert upload(fc, fence=True, boundary=square).status_code != 200
+    assert fc.written == 1  # the fence only
+
+
+def test_every_write_goes_through_the_check(monkeypatch):
+    """The one way to get the link for writing refuses, whoever asks."""
+    worker = _svc.CaptureWorker(camera=None)
+    fc = FlightController()
+    worker._link, worker.link_status.connected, worker.vehicle = fc, True, fc.vehicle
+    fc.vehicle.armed = True
+    monkeypatch.setattr(_svc, "worker", worker)
+    with pytest.raises(_svc.UploadRefused), worker.exclusive_link():
+        pass
+    with pytest.raises(_svc.UploadRefused):
+        _svc._set_param(fc, "WP_SPD", 5)
+    assert fc.written == 0

@@ -232,7 +232,7 @@ def test_exclusive_use_restarts_the_quiet_timers(monkeypatch):
     worker.telemetry = TelemetryRequester(clock=lambda: clock.now)
     for name in ALL:
         worker.telemetry.note(Msg(kind=name))
-    before = time.monotonic()
+    before = worker.vehicle.last_heartbeat_s = time.monotonic()
     with worker.exclusive_link():
         clock.now += 60
     assert worker._last_heard >= before

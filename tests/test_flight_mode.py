@@ -149,7 +149,7 @@ def test_an_answer_to_an_earlier_button_does_not_count(connect):
 
 
 def test_the_pilot_is_noticed_while_an_upload_reads_the_link(connect):
-    aircraft = Flying(report=False)
+    aircraft = Flying(armed=False, report=False)
     worker = fly(connect, aircraft)
     reply = {}
     with worker.exclusive_link() as link:
@@ -256,7 +256,7 @@ def test_no_link_is_an_error(connect):
 
 
 def test_it_is_sent_while_an_upload_holds_the_link(connect):
-    aircraft = Flying()
+    aircraft = Flying(armed=False)
     worker = fly(connect, aircraft)
     with worker.exclusive_link():
         thread = threading.Thread(target=worker.change_mode, args=("LAND",))

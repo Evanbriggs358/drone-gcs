@@ -35,7 +35,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from ..link.param_error import DOES_NOT_EXIST, parse_param_error
-from ..link.state import VehicleState, apply_message, not_airborne_because
+from ..link.state import FRESH_S, VehicleState, apply_message, not_airborne_because
 from ..link.streams import AUTOPILOT, TelemetryRequester
 from .camera import Camera, open_camera
 from .camera_guard import CameraBusy, GuardedCamera
@@ -133,6 +133,13 @@ def _one_write_at_a_time(link) -> None:
             return write(data)
 
     link.write = locked_write
+
+
+class UploadRefused(Exception):
+    """The aircraft is armed, or might be, so nothing may be written to it.
+
+    Not a RuntimeError, so that nothing mistakes it for a failing link.
+    """
 
 
 class ModeRefused(RuntimeError):
@@ -468,9 +475,19 @@ class CaptureWorker:
                 except Exception:  # noqa: BLE001 — it is already broken
                     pass
 
+    def require_disarmed(self) -> None:
+        """Raise UploadRefused unless the aircraft has just said it is disarmed."""
+        heard = self.vehicle.last_heartbeat_s
+        if self.vehicle.armed:
+            raise UploadRefused("the drone is armed. Land, disarm, then upload again")
+        if heard is None or time.monotonic() - heard > FRESH_S:
+            raise UploadRefused(
+                "the drone has not said recently whether it is armed. Try again in a moment"
+            )
+
     @contextmanager
     def exclusive_link(self):
-        """Take sole use of the MAVLink connection for a request/response exchange.
+        """Take sole use of the MAVLink connection, to write to a disarmed aircraft.
 
         The capture pump releases the lock between messages, so this is granted
         within a message interval. Telemetry and capture pause meanwhile, which
@@ -479,6 +496,7 @@ class CaptureWorker:
         with self._io_lock:
             if self._link is None or not self.link_status.connected:
                 raise RuntimeError("no link to the flight controller")
+            self.require_disarmed()
             try:
                 yield self._link
             finally:
@@ -1129,11 +1147,25 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
     """Build an AUTO mission from planned waypoints and write it to the FC.
 
     Verified by reading it back; a rejected or mismatched upload raises rather
-    than reporting a success the aircraft would not honour.
+    than reporting a success the aircraft would not honour. Refused while armed.
     """
-    from ..link.mission import diff_missions, download_mission, upload_mission
-
     items = _build_items(request)
+    try:
+        worker.require_disarmed()
+    except UploadRefused as reason:
+        raise HTTPException(409, f"Nothing was uploaded: {reason}")
+    try:
+        return _write_survey(request, items)
+    except UploadRefused as reason:
+        raise HTTPException(
+            409,
+            "The upload was stopped part way, so the drone may hold a mix of old and new "
+            f"settings. Do not fly it: {reason}",
+        )
+
+
+def _write_survey(request: MissionRequest, items: list) -> dict:
+    from ..link.mission import diff_missions, download_mission, upload_mission
 
     # Before the mission: if this fails, the new survey must not be left on the
     # aircraft without its fence.
@@ -1314,6 +1346,7 @@ def _set_param(link, name: str, value: float, timeout: float = 4.0) -> bool:
     """Set a parameter and confirm the echo. Silent failure otherwise."""
     from pymavlink import mavutil
 
+    worker.require_disarmed()  # again: it may have been armed since the upload began
     link.mav.param_set_send(
         link.target_system, link.target_component, name.encode(),
         float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32,
