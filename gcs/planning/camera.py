@@ -35,7 +35,10 @@ class Camera:
 
     #: Slowest full-resolution capture the camera can sustain, in seconds.
     #: Caps ground speed — fly faster than this allows and photos get skipped.
-    min_capture_interval_s: float = 1.0
+    #: Timed on the Pi, Dec 24, 2026, with its 2011 SD card: 5 MB photos took a median
+    #: of 1.1 s and 9 in 10 were under 1.3 s, with a few stalls of 2 to 6 s. Nearly all
+    #: of it is the card: saving to memory took 0.35 s. Time it again with a new card.
+    min_capture_interval_s: float = 1.5
 
     # -- sensor geometry ---------------------------------------------------
 

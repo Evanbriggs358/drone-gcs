@@ -17,7 +17,7 @@ var Planner = (function () {
     pixel_pitch_um: 1.4,
     focal_length_mm: 4.74,
     long_axis_across_track: true,
-    min_capture_interval_s: 1.0,
+    min_capture_interval_s: 1.5,
   };
 
   function cam_pixel_pitch_mm(c) { return c.pixel_pitch_um / 1000; }
