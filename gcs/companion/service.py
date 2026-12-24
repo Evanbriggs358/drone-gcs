@@ -351,7 +351,7 @@ class CaptureWorker:
     def _resume_flight(self) -> EarlierParts | None:
         """The flight this service was on before it restarted, if there was one."""
         self._session_names()
-        earlier = self._interrupted
+        earlier, self._interrupted = self._interrupted, None  # it can only resume once
         if earlier is not None and earlier.last_image_index is not None:
             self._last_image = (earlier.last_image_index, "earlier part")
         return earlier

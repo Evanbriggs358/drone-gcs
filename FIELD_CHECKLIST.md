@@ -40,6 +40,7 @@ Your transmitter is always in charge. If anything looks wrong, use it, not the p
 - [ ] Switch to **Auto**. It takes off by itself
 - [ ] **Once it is up, centre the throttle stick and leave it there.** With the stick down,
       the drone sinks as soon as you switch to Loiter. The page warns you in red
+- [ ] If the page says **THE CARD CAN'T KEEP UP**, press **Return**. It never does that by itself
 - [ ] The PHOTOS number goes up along the lines. Watch the drone, battery and distance
 - [ ] To stop: **Pause** holds, **Resume** carries on, **Return** comes home, **Land** lands
       where it is. Land and Return keep trying until the drone confirms, but if the page

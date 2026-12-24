@@ -287,7 +287,7 @@ class CaptureSession:
         self.camera = camera
         stamp = name or datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
         folder, number = (names or SessionNames(Path(output_root))).new(stamp)
-        self._created = False
+        self._created = self._info_saved = False
         self._use(folder)
         #: Earlier folders of the same flight, when the service restarted mid-air.
         self.earlier = earlier
@@ -301,7 +301,7 @@ class CaptureSession:
         self.stats = CaptureStats()
         #: The survey being flown, if there is one. save_plan() keeps it.
         self.plan: dict | None = None
-        disk(self.create)
+        disk(self._create_early)
 
     def _use(self, directory: Path) -> None:
         self.directory = directory
@@ -310,18 +310,29 @@ class CaptureSession:
         self.partial_dir = directory / "partial"
         self.manifest_path = directory / "captures.jsonl"
 
+    def _create_early(self) -> None:
+        """A failure here costs nothing yet: the first photo tries again."""
+        try:
+            self.create()
+        except OSError as error:
+            log.warning("could not make %s yet: %s", self.directory.name, error)
+
     def create(self) -> None:
         """Make the folder. Everything that writes calls this first, so that a card
         which fails once is tried again rather than costing the whole flight."""
-        if self._created:
-            return
+        if not self._created:
+            self._make_folders()
+        if not self._info_saved:
+            self.info.save(self.directory)
+            self._info_saved = True
+
+    def _make_folders(self) -> None:
         if not self.directory.is_dir() or self.images_dir.exists():
             self._use(_new_directory(self.directory.parent, self.directory.name))
             if self.info.part == 1:
                 self.info.flight = self.directory.name
         self.images_dir.mkdir()
         self._created = True
-        self.info.save(self.directory)
 
     def mark_armed(self) -> None:
         """This session turned out to be a flight. Call save_info() to keep that."""
@@ -342,7 +353,7 @@ class CaptureSession:
     def finish(self) -> None:
         """Mark the flight as properly ended, so a restart does not continue it."""
         self.create()
-        self.info.closed = True
+        self.info.closed = True  # after its last record: see is_recording
         self.info.save(self.directory)
         try:
             self.partial_dir.rmdir()  # only succeeds when empty

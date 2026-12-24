@@ -147,8 +147,11 @@
     const warning = Rules.photoWarning(photos);
     el("photo-warning").textContent = warning || "";
     el("photo-warning").classList.toggle("hidden", !warning);
-    const saving = data && Rules.savingMessage(data.saving, photos);
+    const saving = data && Rules.savingMessage(data.saving, photos, data.vehicle);
     el("saving-banner").textContent = saving ? saving.text : "";
+    const urgent = !!(saving && saving.urgent);
+    if (urgent && !fly.cardSlow) toast(saving.text, "bad");
+    if (data) fly.cardSlow = urgent;
     el("saving-banner").className = `saving-banner ${saving ? saving.tone : "hidden"}`;
   }
 
@@ -174,6 +177,7 @@
 
   function startPolling() {
     stopPolling();
+    showPhotoState(null);
     poll();
     fly.timer = setInterval(poll, POLL_MS);
   }
@@ -188,12 +192,11 @@
     // A slow or hanging request must not let the next tick start another. On a
     // degraded link requests take longer than the interval, and without this
     // they pile up until the browser is doing nothing else.
-    if (fly.polling) {
-      if (Date.now() - (fly.lastFix || 0) > STALE_AFTER_MS) showPhotoState(null);
-      return;
-    }
+    // First: a laptop that slept still shows what was true before.
+    if (Date.now() - (fly.lastFix || 0) > STALE_AFTER_MS) showPhotoState(null);
+    if (fly.polling) return;
     fly.polling = true;
-    const connection = fly.connection;
+    const connection = fly.connection, asked = Date.now();
 
     let data;
     try {
@@ -205,7 +208,8 @@
     }
     // Disconnected, or connected to something else, while this was on its way.
     if (connection !== fly.connection) return;
-    if (!data) return showStale();
+    // An answer that slept along with the laptop says nothing about now.
+    if (!data || Date.now() - asked > STALE_AFTER_MS) return showStale();
 
     if (!data.connected) return showStale(data.error, data.reconnecting);
 

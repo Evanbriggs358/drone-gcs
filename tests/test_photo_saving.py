@@ -241,6 +241,36 @@ def test_a_card_that_fails_once_does_not_cost_the_flight(worker, monkeypatch):
     arm(worker)
     feed(worker, at(1))
     check_positions(worker.session.directory, [1])
+    assert worker.photos.saver.status()["failed_writes"] == 0  # nothing is missing
+
+
+def test_a_flight_record_that_failed_once_is_written_later(worker, monkeypatch):
+    """Without it, a restart in the air would not find the flight again."""
+    real, failures = os.replace, [OSError("I/O error")]
+
+    def replace_file(source, target):
+        if failures:
+            raise failures.pop()
+        real(source, target)
+
+    monkeypatch.setattr("gcs.companion.sessions.os.replace", replace_file)
+    arm(worker)
+    feed(worker, at(1))
+    directory = worker.session.directory
+    assert json.loads((directory / "session.json").read_text())["number"] == 1
+    assert [d.name for d in directory.parent.iterdir()] == [directory.name]
+    check_positions(directory, [1])
+
+
+def test_an_interrupted_flight_is_resumed_only_once(worker):
+    arm(worker)
+    feed(worker, at(1))
+    again = _svc.CaptureWorker(FakeCamera())
+    feed(again, at(2))
+    assert again.session.info.part == 2
+    again.end_session()
+    feed(again, at(3))
+    assert (again.session.info.part, again.session.stats.failed) == (1, 0)
 
 
 def test_folder_names_are_never_reused(worker, tmp_path):
@@ -331,6 +361,35 @@ def test_a_flight_counts_as_recording_until_its_last_record_is_written(worker, c
     card.free.set()
     until(lambda: not worker.is_recording(session))
     assert len(log_of(session.directory)) == 1
+
+
+def test_it_counts_as_recording_between_the_photo_and_its_record(worker, monkeypatch):
+    """An offload in that moment would miss the last record."""
+    arm(worker)
+    assert worker.photos.flush(5)
+    session, free = worker.session, threading.Event()
+    real = session._write
+    monkeypatch.setattr(session, "_write", lambda entries: (free.wait(10), real(entries)))
+    worker._handle_photos(at(1))
+    arm(worker, False)
+    until(lambda: session.stats.captured == 1)
+    assert session.stats.pending == 0 and worker.is_recording(session)
+    free.set()
+    until(lambda: not worker.is_recording(session))
+
+
+def test_disarming_and_closing_the_flight_are_seen_together(worker):
+    arm(worker)
+    feed(worker, at(1))
+    seen = []
+    with worker._lock:  # as the link thread does while it handles a message
+        asker = threading.Thread(target=lambda: seen.append(worker.power_off["state"]))
+        asker.start()
+        asker.join(0.2)
+        assert seen == []
+        arm(worker, False)
+    asker.join(5)
+    assert seen[0] in ("saving", "safe")
 
 
 def test_a_laptop_that_went_away_cannot_hold_up_the_shutdown(monkeypatch):

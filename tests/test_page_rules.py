@@ -258,9 +258,25 @@ def test_an_older_pi_service_never_looks_safe(nothing):
 
 def test_waiting_photos_are_counted():
     assert "1 photo waiting" in call("savingMessage", saving("saving", 1), FLOWN)["text"]
-    said = call("savingMessage", saving("saving", 40, 250), FLOWN)
-    assert "40 photos waiting" in said["text"] and "not keeping up" in said["text"]
-    assert said["tone"] == "bad"
+    assert "10 photos waiting" in call("savingMessage", saving("saving", 10), FLOWN)["text"]
+
+
+@pytest.mark.parametrize("waiting, warned", [(1, False), (10, False), (11, True), (60, True)])
+def test_more_than_ten_waiting_photos_tells_the_pilot_to_return(waiting, warned):
+    flying = {"armed": True, "mode": "AUTO"}
+    said = call("savingMessage", saving("saving", waiting), FLOWN, flying)
+    assert ("CAN'T KEEP UP" in said["text"] and "Press Return" in said["text"]) is warned
+    assert (said["tone"] == "bad") is warned
+    assert f"{waiting} photo" in said["text"]
+
+
+@pytest.mark.parametrize("vehicle", [
+    {"armed": True, "mode": "RTL"}, {"armed": True, "mode": "LAND"},
+    {"armed": False, "mode": "LAND"}, None,
+])
+def test_return_is_not_suggested_when_it_makes_no_sense(vehicle):
+    said = call("savingMessage", saving("saving", 11), FLOWN, vehicle)["text"]
+    assert "CAN'T KEEP UP" in said and "ot power off" in said and "Press Return" not in said
 
 
 def test_photos_that_could_not_be_saved_are_never_hidden():
@@ -281,7 +297,7 @@ def test_missing_photo_records_are_reported():
 
 
 PAGE = """
-const nodes = {}, replies = [], ticks = [];
+const nodes = {}, replies = [], ticks = [], asked = [], toasts = [];
 const node = () => new Proxy({ textContent: "", innerHTML: "", className: "", value: "", dataset: {},
   classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, style: {},
   handlers: {}, addEventListener(kind, does) { this.handlers[kind] = does; },
@@ -292,14 +308,14 @@ globalThis.document = { getElementById: (id) => nodes[id] = nodes[id] || node(),
   addEventListener() {} };
 globalThis.window = globalThis; globalThis.addEventListener = () => {};
 globalThis.localStorage = { getItem: () => null, setItem() {} };
-globalThis.toast = () => {};
+globalThis.toast = (text) => { toasts.push(text); };
 globalThis.setInterval = (does) => { ticks.push(does); return 1; };
 globalThis.clearInterval = () => { ticks.length = 0; };
 const anything = new Proxy(function () {}, { set: () => true, apply: () => anything,
   get: (_, k) => k === Symbol.toPrimitive ? () => "" : k === "then" ? undefined : anything });
 globalThis.planner = globalThis.L = anything;
 const health = { camera: "c", free_disk_gb: 1, link: { connected: true }, aircraft: "real" };
-globalThis.fetch = (url) => url !== "api/companion/status"
+globalThis.fetch = (url) => (asked.push(url), url) !== "api/companion/status"
   ? Promise.resolve({ ok: true, json: async () => ({ url: "u", health }) })
   : new Promise((yes) => replies.push((data) => yes({ ok: true, json: async () => data })));
 const settle = () => new Promise((r) => setTimeout(r, 5));
@@ -336,6 +352,53 @@ def test_a_late_answer_after_disconnecting_never_says_safe():
   while (replies.length) replies.shift()(good);  // ...and is answered too late
   await settle();
   console.log(JSON.stringify([before, nodes["saving-banner"].textContent]));
+  process.exit(0);
+""")
+    assert said[0].startswith("Safe to power off") and said[1] == ""
+
+
+def test_the_page_warns_but_never_changes_the_mode_itself():
+    texts, toasts, asked = page(CONNECT + """
+  const texts = [];
+  for (const waiting of [10, 11, 12, 3]) {
+    if (!replies.length) { ticks.at(-1)(); await settle(); }
+    replies.shift()({ ...good, vehicle: { ...good.vehicle, armed: true, mode: "AUTO" },
+      saving: { ...good.saving, waiting, power_off: { state: "saving", detail: "" } } });
+    await settle();
+    texts.push(nodes["saving-banner"].textContent + nodes["saving-banner"].className);
+  }
+  console.log(JSON.stringify([texts, toasts, asked]));
+  process.exit(0);
+""")
+    assert [("CAN'T KEEP UP" in t and "bad" in t) for t in texts] == [False, True, True, False]
+    assert sum("CAN'T KEEP UP" in t for t in toasts) == 1  # once, not every 2 s
+    assert set(asked) <= {"api/companion/connect", "api/companion/status", "api/companion/preview"}
+
+
+def test_a_laptop_that_slept_does_not_show_an_old_safe():
+    said = page(CONNECT + """
+  const banner = () => nodes["saving-banner"].textContent, real = Date.now;
+  replies.shift()(good); await settle();
+  const said = [banner()];
+  Date.now = () => real() + 3600e3;
+  ticks.at(-1)(); said.push(banner());           // woken: nothing has been answered yet
+  Date.now = () => real() + 7200e3;
+  replies.shift()(good); await settle(); said.push(banner());  // an answer from before a sleep
+  ticks.at(-1)(); await settle(); replies.shift()(good); await settle(); said.push(banner());
+  console.log(JSON.stringify(said));
+  process.exit(0);
+""")
+    assert said[1] == said[2] == ""
+    assert said[0] == said[3] and said[0].startswith("Safe to power off")
+
+
+def test_connecting_again_clears_an_old_safe():
+    said = page(CONNECT + """
+  replies.shift()(good); await settle();
+  const said = [nodes["saving-banner"].textContent];
+  nodes["btn-connect"].handlers.click(); await settle();
+  said.push(nodes["saving-banner"].textContent);
+  console.log(JSON.stringify(said));
   process.exit(0);
 """)
     assert said[0].startswith("Safe to power off") and said[1] == ""

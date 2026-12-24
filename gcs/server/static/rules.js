@@ -162,7 +162,9 @@ var Rules = (function () {
   /* What to say about photos not yet on the Pi's card, or null. `photos` is the current or
    * last session. "Safe to power off" appears only when the Pi itself says so: silence,
    * an older Pi service or a lost link must never look like it. */
-  function savingMessage(saving, photos) {
+  var MANY_WAITING = 10;
+
+  function savingMessage(saving, photos, vehicle) {
     if (!saving || !saving.power_off) return null;
     var state = saving.power_off.state, waiting = saving.waiting;
     // Counted since the Pi started, so a new session cannot hide what was lost.
@@ -172,11 +174,20 @@ var Rules = (function () {
       lost += (lost ? ", and " : " ") + "the photo records are INCOMPLETE";
     }
     if (lost) lost += ": " + saving.last_error + ".";
+    if (waiting > MANY_WAITING) {
+      // Only ever advice: the page never changes the drone's mode by itself.
+      var advice = " Do not power off.";
+      if (vehicle && vehicle.armed) {
+        advice = ["RTL", "LAND"].indexOf(vehicle.mode) >= 0
+          ? " It is already on its way down. Do not power off after landing until this clears."
+          : " Press Return to bring the drone back before photos are missed.";
+      }
+      return { tone: "bad", urgent: true, text: "THE CARD CAN'T KEEP UP: " + count(waiting) +
+        " waiting to be saved." + advice + lost };
+    }
     if (state === "saving" && waiting) {
-      var full = saving.waiting_mb > saving.limit_mb / 2
-        ? " The card is not keeping up: photos will be missed once the memory is full." : "";
-      return { tone: full || lost ? "bad" : "info", text: "DO NOT POWER OFF THE PI: " +
-        count(waiting) + " waiting to be saved." + full + lost };
+      return { tone: lost ? "bad" : "info", text: "DO NOT POWER OFF THE PI: " +
+        count(waiting) + " waiting to be saved." + lost };
     }
     if (!lost && !photos) return null;
     if (state === "armed" || state === "recording") {
