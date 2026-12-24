@@ -38,11 +38,14 @@ Your transmitter is always in charge. If anything looks wrong, use it, not the p
       run the pre-flight checks again, and arm again
 - [ ] Switch to **Auto**. It takes off by itself
 - [ ] **Once it is up, centre the throttle stick and leave it there.** With the stick down,
-      Pause makes the drone sink to the ground. The page warns you in red
+      the drone sinks as soon as you switch to Loiter. The page warns you in red
 - [ ] The PHOTOS number goes up along the lines. Watch the drone, battery and distance
 - [ ] To stop: **Pause** holds, **Resume** carries on, **Return** comes home, **Land** lands
       where it is. Land and Return keep trying until the drone confirms, but if the page
       says NOT CONFIRMED or FAILED, use the transmitter
+- [ ] While paused, the sticks do nothing. **To take over: centre the throttle, then move the
+      mode switch to Loiter.** If it is already on Loiter, move it off and back
+- [ ] Loiter does not hold it (no GPS)? Switch to **Stabilize** and fly by hand
 - [ ] It lands and disarms by itself. Throttle down, switch out of Auto, confirm **disarmed**
 
 ## Before you leave

@@ -71,21 +71,33 @@ var Rules = (function () {
     return copy;
   }
 
-  /* Pause holds height only if the throttle stick is centred: the drone climbs or sinks
-   * with the stick in LOITER, however it got there. Null when there is nothing to say. */
+  // Pause is BRAKE, which ignores the sticks. The flight controller only acts when the
+  // switch moves, so one that is already on Loiter does nothing.
+  var TAKE_OVER = "centre the throttle, then move the mode switch to Loiter. If it is " +
+    "already on Loiter, move it off and back";
+
+  /* What to show for as long as the drone is paused, or null. */
+  function pausedMessage(vehicle) {
+    if (!vehicle.armed || vehicle.mode !== "BRAKE") return null;
+    return "PAUSED: the sticks do nothing. To take over, " + TAKE_OVER + ".";
+  }
+
+  /* The drone climbs or sinks with the throttle stick in LOITER, which is where the pilot
+   * takes over. Null when there is nothing to say. */
   function throttleWarning(vehicle) {
     if (!vehicle.armed || !vehicle.airborne || vehicle.throttle === "centred") return null;
     var moving = vehicle.throttle === "low" ? "sink" : "climb";
     if (vehicle.throttle !== "low" && vehicle.throttle !== "high") {
-      if (["AUTO", "LOITER", "RTL"].indexOf(vehicle.mode) < 0) return null;
-      return "Cannot tell where the throttle stick is. Centre it, or Pause may not hold height.";
+      if (["AUTO", "LOITER", "RTL", "BRAKE"].indexOf(vehicle.mode) < 0) return null;
+      return "Cannot tell where the throttle stick is. Centre it, or the drone may climb or " +
+        "sink in Loiter.";
     }
     if (vehicle.mode === "LOITER") {
       return "THROTTLE NOT CENTRED: the drone will " + moving + ". Centre the stick to hold height.";
     }
-    if (vehicle.mode === "AUTO" || vehicle.mode === "RTL") {
-      return "THROTTLE NOT CENTRED: if you press Pause the drone will " + moving +
-        ". Centre the stick now.";
+    if (["AUTO", "RTL", "BRAKE"].indexOf(vehicle.mode) >= 0) {
+      return "THROTTLE NOT CENTRED: the drone will " + moving + " once you switch to Loiter. " +
+        "Centre the stick now.";
     }
     return null;
   }
@@ -124,6 +136,10 @@ var Rules = (function () {
     if (reply.confirmed === true) {
       return { tone: "good", text: label + " confirmed by the drone." };
     }
+    if (label === "Pause") {
+      return modeFailed(label, (reply.detail || "no answer") + ". The drone last reported " +
+        (reply.current || "nothing"));
+    }
     return {
       tone: "bad",
       text: label + " NOT CONFIRMED: " + (reply.detail || "no answer") +
@@ -132,11 +148,24 @@ var Rules = (function () {
     };
   }
 
+  /* A Pause or Resume that did not happen. Loiter needs GPS just as Pause does, so it may
+   * be refused for the same reason. */
+  function modeFailed(label, why) {
+    return {
+      tone: "bad",
+      text: label + " FAILED: " + why + ". Use your RC transmitter" + (label === "Pause" ?
+        " now: " + TAKE_OVER + ". If Loiter does not hold it, switch to Stabilize and fly by hand." :
+        "."),
+    };
+  }
+
   return {
     aircraftBanner: aircraftBanner,
     missionFrom: missionFrom,
     uploadProblem: uploadProblem,
     modeMessage: modeMessage,
+    modeFailed: modeFailed,
+    pausedMessage: pausedMessage,
     throttleWarning: throttleWarning,
     readinessExpired: readinessExpired,
     urgentFinished: urgentFinished,

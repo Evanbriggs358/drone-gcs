@@ -55,7 +55,8 @@ Consequences:
 
 The app uploads a mission and monitors it. In-flight, the GCS provides:
 
-- **Pause** — switches to LOITER (hold position)
+- **Pause** — switches to BRAKE (stops and holds position; the sticks do nothing until the
+  pilot changes mode on the transmitter)
 - **Resume** — switches back to AUTO. Refused unless armed and already in the air
 - **Return to launch** — switches to RTL
 - **Land immediately** — switches to LAND
@@ -207,7 +208,7 @@ Defaults: 70% front / 70% side, matching the previous system.
   flight mode
 - **Battery gauge** with visual bar and toast warnings at 30% and 15%
 - **Wind estimation** displayed live during flight
-- **In-flight controls:** pause (LOITER), resume (AUTO), return (RTL), land
+- **In-flight controls:** pause (BRAKE), resume (AUTO), return (RTL), land
 - Live camera preview before flight — ~1 fps JPEG stream from the Pi, off while armed
 - Auto-reconnect when WiFi drops, with stale-data visual indicator
 - **GCS-side telemetry recording** — JSONL black-box log with flush-after-write for

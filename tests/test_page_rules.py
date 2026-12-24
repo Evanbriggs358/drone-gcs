@@ -189,15 +189,18 @@ def test_the_page_plans_exactly_like_the_tested_planner():
 
 
 @pytest.mark.parametrize("change, words", [
-    ({}, "if you press Pause the drone will sink"),
+    ({}, "will sink once you switch to Loiter"),
     ({"throttle": "high"}, "will climb"),
+    ({"mode": "BRAKE"}, "will sink once you switch to Loiter"),
+    ({"mode": "BRAKE", "throttle": "unknown"}, "Cannot tell"),
+    ({"mode": "BRAKE", "throttle": "centred"}, None),
     ({"mode": "LOITER"}, "the drone will sink"),
     ({"throttle": "unknown"}, "Cannot tell"),
     ({"throttle": None}, "Cannot tell"),
     ({"throttle": "centred"}, None),
     ({"armed": False}, None),
     ({"airborne": False}, None),  # the stick has to be down to launch
-    ({"mode": "RTL"}, "if you press Pause the drone will sink"),
+    ({"mode": "RTL"}, "will sink once you switch to Loiter"),
     ({"mode": "RTL", "throttle": "unknown"}, "Cannot tell"),
     ({"mode": "LAND"}, None),
     ({"mode": "STABILIZE"}, None),
@@ -206,6 +209,32 @@ def test_the_throttle_warning(change, words):
     said = call("throttleWarning", {
         "armed": True, "airborne": True, "mode": "AUTO", "throttle": "low", **change})
     assert said is None if words is None else words in said
+
+
+TAKE_OVER = "centre the throttle, then move the mode switch to Loiter"
+
+
+def test_while_paused_the_page_says_how_to_take_over():
+    paused = {"armed": True, "mode": "BRAKE"}
+    assert TAKE_OVER in call("pausedMessage", paused)
+    for change in ({"mode": "LOITER"}, {"mode": "AUTO"}, {"armed": False}):
+        assert call("pausedMessage", {**paused, **change}) is None
+    checklist = (RULES.parents[3] / "FIELD_CHECKLIST.md").read_text(encoding="utf-8")
+    assert TAKE_OVER in " ".join(checklist.split())
+
+
+def test_a_failed_pause_sends_the_pilot_to_the_transmitter():
+    refused = call("modeMessage", "Pause", {
+        "confirmed": False, "current": "AUTO", "detail": "the flight controller refused"})
+    unsent = call("modeFailed", "Pause", "no answer from the Pi")
+    for said in (refused, unsent):
+        assert said["tone"] == "bad" and "Pause FAILED" in said["text"]
+        assert "Use your RC transmitter now" in said["text"] and TAKE_OVER in said["text"]
+    assert "refused" in refused["text"] and "last reported AUTO" in refused["text"]
+
+
+def test_the_pause_button_asks_for_brake():
+    assert 'sendMode("BRAKE", "Pause")' in RULES.with_name("fly.js").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("age_s, silent_s, armed, words", [

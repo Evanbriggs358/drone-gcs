@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>drone-gcs</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=10">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script type="importmap">
 {
@@ -22,6 +22,7 @@
   <div id="sim-banner" class="sim-banner hidden" role="status"><b></b> <span></span></div>
   <div id="camera-banner" class="camera-banner hidden" role="alert"></div>
   <div id="throttle-warning" class="camera-banner hidden" role="alert"></div>
+  <div id="paused-banner" class="paused-banner hidden" role="status"></div>
 </div>
 
 <header>
@@ -184,7 +185,7 @@
         <div id="telemetry" class="telemetry skeleton"></div>
         <div id="flight-controls" class="flight-controls hidden">
           <div class="fc-row">
-            <button id="btn-fc-pause" class="fc-btn pause" title="Pause — hold position">Pause</button>
+            <button id="btn-fc-pause" class="fc-btn pause" title="Pause — stop and hold position. The sticks do nothing until you change mode">Pause</button>
             <button id="btn-fc-resume" class="fc-btn resume" title="Resume the mission. Only works in the air">Resume</button>
           </div>
           <div class="fc-row">
@@ -333,8 +334,8 @@ function toast(message, tone) {
 </script>
 <script src="planner.js?v=7"></script>
 <script src="plan.js?v=8"></script>
-<script src="rules.js?v=4"></script>
-<script src="fly.js?v=12"></script>
+<script src="rules.js?v=5"></script>
+<script src="fly.js?v=13"></script>
 <script type="module" src="app.js?v=16"></script>
 </body>
 </html>

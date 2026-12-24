@@ -144,6 +144,9 @@
     const node = el("throttle-warning");
     node.textContent = warning || "";
     node.classList.toggle("hidden", !warning);
+    const paused = vehicle && Rules.pausedMessage(vehicle);
+    el("paused-banner").textContent = paused || "";
+    el("paused-banner").classList.toggle("hidden", !paused);
   }
 
   // What to show for photos, counting every folder of a flight split by a restart.
@@ -433,7 +436,7 @@
       if (!response.ok) throw new Error(data.detail || "it could not be sent");
       result = Rules.modeMessage(label, data);
     } catch (error) {
-      result = { tone: "bad", text: `${label} FAILED: ${error.message || error}` };
+      result = Rules.modeFailed(label, error.message || error);
     }
     if (thisOne !== latestMode) return;  // a newer button has taken over
     showMode(result);
@@ -447,7 +450,7 @@
     node.className = `link-status ${message ? message.tone : ""}`;
   }
 
-  el("btn-fc-pause").addEventListener("click", () => sendMode("LOITER", "Pause"));
+  el("btn-fc-pause").addEventListener("click", () => sendMode("BRAKE", "Pause"));
   el("btn-fc-resume").addEventListener("click", () => sendMode("AUTO", "Resume"));
   el("btn-fc-rtl").addEventListener("click", () => sendUrgent("RTL", "Return"));
   el("btn-fc-land").addEventListener("click", () => sendUrgent("LAND", "Land"));
@@ -457,7 +460,7 @@
     if (!fly.connected) { panel.classList.add("hidden"); return; }
     panel.classList.remove("hidden");
 
-    var map = { LOITER: "btn-fc-pause", AUTO: "btn-fc-resume", RTL: "btn-fc-rtl", LAND: "btn-fc-land" };
+    var map = { BRAKE: "btn-fc-pause", AUTO: "btn-fc-resume", RTL: "btn-fc-rtl", LAND: "btn-fc-land" };
     document.querySelectorAll(".fc-btn.pause,.fc-btn.resume,.fc-btn.rtl,.fc-btn.land").forEach(function (btn) { btn.classList.remove("active-mode"); });
     var active = map[mode];
     if (active) el(active).classList.add("active-mode");

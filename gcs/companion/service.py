@@ -1610,8 +1610,9 @@ class ModeRequest(BaseModel):
 def set_mode(request: ModeRequest) -> dict:
     """Switch the flight controller to a different flight mode.
 
-    Only a short allowlist: LOITER to pause, RTL to come home, LAND to put it down
-    now, BRAKE to stop in place, and AUTO to resume, but only in the air.
+    Only a short allowlist: BRAKE to pause, LOITER to hold position with the
+    sticks live, RTL to come home, LAND to put it down now, and AUTO to resume, but
+    only in the air.
     "confirmed" is true only once the aircraft itself reports the new mode. "sending"
     means a Land or Return is still being repeated, and will be until that happens.
     """

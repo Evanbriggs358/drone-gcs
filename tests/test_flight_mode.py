@@ -18,7 +18,7 @@ from tests.test_preflight_service import (  # noqa: F401 — connect is a fixtur
     Aircraft, Msg, PiCamera, _svc, connect, heartbeat,
 )
 
-MODES = {"AUTO": 3, "LOITER": 5, "RTL": 6, "LAND": 9}
+MODES = {"AUTO": 3, "LOITER": 5, "RTL": 6, "LAND": 9, "BRAKE": 17}
 #: ArduCopter's own commands for these two: NAV_RETURN_TO_LAUNCH and NAV_LAND.
 OWN_COMMAND = {20: 6, 21: 9}
 ON_GROUND, IN_AIR, TAKING_OFF, LANDING = 1, 2, 3, 4
@@ -100,6 +100,44 @@ def test_a_refusal_is_not_a_success(connect):
     assert reply["current"] == "GUIDED"
 
 
+def test_a_refused_pause_says_so_and_changes_nothing(connect):
+    aircraft = Flying(obey=False)
+    aircraft.set(3)
+    fly(connect, aircraft)
+    reply = press("BRAKE").json()
+    assert (reply["confirmed"], reply["current"]) == (False, "AUTO")
+    assert "refused" in reply["detail"] and aircraft.commands == [17]
+
+
+@pytest.mark.parametrize("then", ["AUTO", "RTL", "LAND"])
+def test_a_pause_can_be_followed_by_anything(connect, then):
+    aircraft = Flying()
+    fly(connect, aircraft)
+    for mode in ("BRAKE", then):
+        assert press(mode).json()["confirmed"] is True
+    assert aircraft.commands == [17, MODES[then]]
+
+
+@pytest.mark.parametrize("mode", [5, 0], ids=["Loiter", "Stabilize"])
+def test_the_pilot_takes_over_from_a_pause(connect, mode):
+    """With the mode switch. Nothing here may put it back."""
+    aircraft = Flying()
+    worker = fly(connect, aircraft)
+    assert press("BRAKE").json()["confirmed"] is True
+    aircraft.set(mode)
+    until(lambda: worker.vehicle.mode != "BRAKE")
+    time.sleep(0.4)
+    assert aircraft.commands == [17] and aircraft.beats[0].custom_mode == mode
+
+
+def test_the_pilot_takes_over_while_a_pause_is_still_being_sent(connect):
+    aircraft = Flying(lose_commands=99)
+    fly(connect, aircraft)
+    threading.Timer(0.05, aircraft.set, [5]).start()
+    assert press("BRAKE").json()["confirmed"] is False
+    assert aircraft.commands == [17]
+
+
 def test_a_lost_command_is_sent_again(connect):
     aircraft = Flying(lose_commands=2)
     fly(connect, aircraft)
@@ -109,7 +147,7 @@ def test_a_lost_command_is_sent_again(connect):
 
 def test_no_report_is_not_a_success(connect):
     fly(connect, Flying(lose_commands=99))
-    reply = press("LOITER").json()
+    reply = press("BRAKE").json()
     assert reply["confirmed"] is False and "did not report" in reply["detail"]
 
 
@@ -127,12 +165,12 @@ def test_a_newer_button_wins(connect):
     aircraft = Flying(lose_commands=1)
     worker = fly(connect, aircraft)
     first = {}
-    thread = threading.Thread(target=lambda: first.update(worker.change_mode("LOITER")))
+    thread = threading.Thread(target=lambda: first.update(worker.change_mode("BRAKE")))
     thread.start()
     time.sleep(0.05)
     assert press("LAND").json()["confirmed"] is True
     thread.join()
-    assert first["confirmed"] is False and aircraft.commands == [5, 9]
+    assert first["confirmed"] is False and aircraft.commands == [17, 9]
 
 
 def test_an_accepted_command_is_never_repeated(connect):
@@ -147,14 +185,14 @@ def test_an_answer_to_an_earlier_button_does_not_count(connect):
     """Pause is accepted, Land just after it is lost: Land must be sent again."""
     aircraft = Flying(report=False)
     worker = fly(connect, aircraft)
-    thread = threading.Thread(target=worker.change_mode, args=("LOITER",))
+    thread = threading.Thread(target=worker.change_mode, args=("BRAKE",))
     thread.start()
     time.sleep(0.05)
     aircraft.lose_commands = 1
     aircraft.report = True
     assert press("LAND").json()["confirmed"] is True
     thread.join()
-    assert aircraft.commands == [5, 9, 9]
+    assert aircraft.commands == [17, 9, 9]
 
 
 # -- Land and Return: kept up until confirmed, and ahead of Pause and Resume ----
@@ -188,7 +226,7 @@ def test_a_refusal_is_tried_again(connect):
     assert press("RTL").json()["confirmed"] is True and len(aircraft.commands) >= 3
 
 
-@pytest.mark.parametrize("other", ["LOITER", "AUTO"])
+@pytest.mark.parametrize("other", ["BRAKE", "AUTO"])
 @pytest.mark.parametrize("urgent", ["LAND", "RTL"])
 def test_pause_and_resume_cannot_replace_it(connect, urgent, other):
     aircraft = Flying(lose_commands=99)
@@ -210,7 +248,7 @@ def test_a_refused_resume_does_not_end_a_lost_land(connect):
     until(lambda: worker._urgent.state == "confirmed")
 
 
-@pytest.mark.parametrize("other", ["LOITER", "AUTO"])
+@pytest.mark.parametrize("other", ["BRAKE", "AUTO"])
 def test_it_wins_even_if_it_arrives_after_a_newer_pause(connect, other):
     aircraft = Flying()
     fly(connect, aircraft)._started_s -= 100
@@ -224,7 +262,7 @@ def test_a_pause_pressed_before_it_was_confirmed_is_too_late(connect):
     pressed = time.monotonic()
     assert press("RTL").json()["confirmed"] is True
     paused = pressed + 0.1  # after the Return, but while it was still being sent
-    assert press("LOITER", ago=time.monotonic() - paused).status_code == 409
+    assert press("BRAKE", ago=time.monotonic() - paused).status_code == 409
 
 
 def test_a_pause_cannot_slip_out_just_behind_it(connect):
@@ -244,7 +282,7 @@ def test_a_pause_cannot_slip_out_just_behind_it(connect):
             real.release()
 
     worker._mode_lock = Lock()
-    assert worker.change_mode("LOITER")["confirmed"] is False and aircraft.commands == []
+    assert worker.change_mode("BRAKE")["confirmed"] is False and aircraft.commands == []
 
 
 def test_an_older_return_cannot_replace_a_newer_land(connect):
@@ -323,12 +361,12 @@ def test_nothing_is_sent_again_once_it_was_accepted(connect):
 def test_a_pause_reported_very_late_does_not_look_like_the_pilot(connect):
     aircraft = Flying(report=False)
     worker = fly(connect, aircraft)
-    worker.change_mode("LOITER")
+    worker.change_mode("BRAKE")
     aircraft.silent, aircraft.lose_commands = True, 99
     worker._heartbeat_seen_s -= 5
     worker._modes_sent = [(when - 4, mode) for when, mode in worker._modes_sent]
     assert press("LAND").json()["sending"] is True
-    aircraft.set(5)
+    aircraft.set(17)
     aircraft.report, aircraft.silent, aircraft.lose_commands = True, False, 0
     until(lambda: worker._urgent.state == "confirmed")
 
@@ -344,17 +382,17 @@ def test_a_return_can_be_paused_once_it_is_confirmed(connect):
     """There may be something in the way of the flight home."""
     fly(connect, Flying())
     assert press("RTL").json()["confirmed"] is True
-    assert press("LOITER").json()["confirmed"] is True
+    assert press("BRAKE").json()["confirmed"] is True
 
 
 def test_pause_taking_effect_late_does_not_look_like_the_pilot(connect):
     aircraft = Flying(report=False)
     worker = fly(connect, aircraft)
-    thread = threading.Thread(target=worker.change_mode, args=("LOITER",))
+    thread = threading.Thread(target=worker.change_mode, args=("BRAKE",))
     thread.start()
     time.sleep(0.05)
     aircraft.lose_commands = 3
-    threading.Timer(0.1, aircraft.set, [5]).start()  # only now does it report the pause
+    threading.Timer(0.1, aircraft.set, [17]).start()  # only now does it report the pause
     aircraft.report = True
     assert press("LAND").json()["confirmed"] is True
     thread.join()
@@ -474,7 +512,7 @@ def test_every_real_link_reports_to_the_flight_buttons(monkeypatch):
 # -- buttons held up by the WiFi -----------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["AUTO", "LOITER"])
+@pytest.mark.parametrize("mode", ["AUTO", "BRAKE"])
 def test_a_button_that_arrives_late_is_refused(connect, mode):
     aircraft = Flying()
     fly(connect, aircraft)
@@ -547,7 +585,7 @@ def test_a_button_still_works_after_the_service_restarts(connect, laptop, monkey
 def test_no_link_is_an_error(connect):
     worker = fly(connect, Flying())
     worker._drop_link("unplugged")
-    assert press("LOITER").status_code == 502
+    assert press("BRAKE").status_code == 502
     reply = press("LAND").json()  # this one is kept until the link is back
     assert reply["sending"] is True and "no link" in reply["detail"]
 
