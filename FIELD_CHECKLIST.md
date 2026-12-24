@@ -50,6 +50,8 @@ Your transmitter is always in charge. If anything looks wrong, use it, not the p
       holds height, but it drifts with the wind, so steer it home and land. **Stabilize** is the
       last resort: there you hold height by hand too
 - [ ] It lands and disarms by itself. Throttle down, switch out of Auto, confirm **disarmed**
+- [ ] Wait for **Safe to power off** on the page. Photos still in the Pi's memory are lost if
+      the battery comes out first
 
 ## Before you leave
 - [ ] **Offload photos**, name left blank. Wait for "every file checked". If it stops, click again

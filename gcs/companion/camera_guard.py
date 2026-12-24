@@ -17,7 +17,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from .camera import Camera, FakeCamera
+from .camera import Camera, FakeCamera, Photo
+from .photo_quality import problems
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +59,20 @@ def check_photo(path: str | Path) -> str | None:
         return (f"The test photo is almost completely {look}. Check the lens cap and look "
                 "at the camera preview. Indoors it may just be too dark")
     return None
+
+
+def _describe(found: list[str]) -> str | None:
+    """The first problem with the test photo, in words a pilot can act on."""
+    return next((TEST_PHOTO_PROBLEMS[kind] for kind in found), None)
+
+
+TEST_PHOTO_PROBLEMS = {
+    "dark": "The test photo is too dark, even at the camera's limits. Indoors that is "
+            "normal. Outdoors, check the lens cap or wait for more light",
+    "bright": "The test photo is too bright, or has large pure white areas",
+    "blurry": "Photos would be blurred at the planned speed in this light. Fly slower "
+              "or higher, or wait for more light",
+}
 
 
 class GuardedCamera:
@@ -104,14 +119,14 @@ class GuardedCamera:
                 "restarts": self.restarts,
             }
 
-    def capture(self, path: str | Path, start_within_s: float | None = None) -> None:
+    def capture(self, start_within_s: float | None = None) -> Photo:
         """Take a photo. Raises CameraBusy if it cannot start within the limit."""
-        def take(camera: Camera) -> None:
+        def take(camera: Camera) -> Photo:
             self.last_start_s = time.monotonic()
-            camera.capture(path)
+            return camera.capture()
 
         try:
-            self._call(
+            photo = self._call(
                 take, wait_s=self.timeout_s if start_within_s is None else start_within_s
             )
         except (CameraNotResponding, CameraBusy):
@@ -122,9 +137,10 @@ class GuardedCamera:
                 self._restart(f"{self._failures} photos in a row failed: {error}")
             raise
         self._failures = 0
+        return photo
 
-    def test_photo(self, folder: Path) -> tuple[str, str | None]:
-        """Take a photo the way a survey does, check it and delete it.
+    def test_photo(self, folder: Path, plan: dict | None = None) -> tuple[str, str | None]:
+        """Take a photo the way a survey does, save it, check it and delete it.
 
         Returns what was found and any warning. Raises if there is no usable photo.
         """
@@ -138,10 +154,16 @@ class GuardedCamera:
             except OSError:
                 pass
         try:
-            self.capture(path, start_within_s=1.0)
-            kilobytes = path.stat().st_size / 1024
-            warning = check_photo(path)
-            return f"Test photo taken and checked ({kilobytes:.0f} KB)", warning
+            photo = self.capture(start_within_s=1.0)
+            with path.open("wb") as handle:
+                handle.write(photo.jpeg)
+                handle.flush()
+                os.fsync(handle.fileno())
+            detail = f"Test photo taken and checked ({len(photo.jpeg) / 1024:.0f} KB"
+            if photo.exposure_s and photo.gain:
+                detail += f", 1/{1 / photo.exposure_s:.0f} s, gain {photo.gain:.1f}"
+            warning = check_photo(path) or _describe(problems(photo, plan))
+            return detail + ")", warning
         finally:
             path.unlink(missing_ok=True)
 
@@ -211,6 +233,9 @@ class GuardedCamera:
             except Exception as error:  # noqa: BLE001 — keep trying for the whole flight
                 attempts += 1
                 log.error("could not open the camera: %s", error)
+                if old is None:
+                    with self._state:
+                        self._problem = f"the camera is not open yet: {error}"
                 # Only if it worked before: a camera that was never there would
                 # otherwise restart the service over and over.
                 if old is not None and self._give_up and attempts == ATTEMPTS_BEFORE_GIVING_UP:

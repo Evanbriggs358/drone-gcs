@@ -71,6 +71,33 @@ def next_number(root: Path) -> int:
     return sessions[-1][1].number + 1 if sessions else 1
 
 
+class SessionNames:
+    """Hands out folder names and flight numbers from memory.
+
+    The card is read once, when the service starts. A flight can begin while the card
+    is stalled, and the thread that starts it also listens to the flight controller.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._names = {d.name for d in root.iterdir()} if root.is_dir() else set()
+        self._number = next_number(root) - 1
+
+    def new(self, wanted: str) -> tuple[Path, int]:
+        """A folder not used before, though not made yet, and the next number.
+
+        A Pi has no battery-backed clock, so without internet it can boot with an old
+        time and produce a name it has already used.
+        """
+        name, attempt = wanted, 1
+        while name in self._names:
+            attempt += 1
+            name = f"{wanted}_{attempt}"
+        self._names.add(name)
+        self._number += 1
+        return self.root / name, self._number
+
+
 def read_records(manifest: Path) -> tuple[list[dict], int]:
     """Records from a photo log, and how many lines were unreadable.
 

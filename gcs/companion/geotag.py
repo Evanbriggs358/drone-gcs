@@ -17,6 +17,7 @@ produces a model floating at the wrong elevation.
 
 from __future__ import annotations
 
+import io
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -54,9 +55,16 @@ class GeoTag:
 
 def write_geotag(image_path: str | Path, tag: GeoTag) -> None:
     """Write position and heading into an existing JPEG's EXIF, in place."""
-    path = str(image_path)
+    path = Path(image_path)
+    path.write_bytes(add_geotag(path.read_bytes(), tag))
+
+
+def add_geotag(jpeg: bytes, tag: GeoTag) -> bytes:
+    """The same JPEG with position and heading in its EXIF. Touches no disk."""
+    if jpeg[:2] != b"\xff\xd8":  # piexif would take anything else for a file name
+        raise ValueError("this is not a JPEG")
     try:
-        exif = piexif.load(path)
+        exif = piexif.load(jpeg)
     except Exception:  # noqa: BLE001 - a JPEG with no EXIF block at all
         exif = {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}, "thumbnail": None}
 
@@ -86,7 +94,9 @@ def write_geotag(image_path: str | Path, tag: GeoTag) -> None:
         "%Y:%m:%d %H:%M:%S"
     ).encode()
 
-    piexif.insert(piexif.dump(exif), path)
+    tagged = io.BytesIO()
+    piexif.insert(piexif.dump(exif), jpeg, tagged)
+    return tagged.getvalue()
 
 
 def read_geotag(image_path: str | Path) -> GeoTag | None:

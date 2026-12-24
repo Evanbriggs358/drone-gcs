@@ -608,7 +608,7 @@ def test_a_frozen_camera_does_not_delay_it_and_no_trigger_is_missed(connect):
     release = threading.Event()
 
     class Frozen(PiCamera):
-        def capture(self, path):
+        def capture(self):
             release.wait(10)
 
     aircraft = Flying(lose_commands=2)

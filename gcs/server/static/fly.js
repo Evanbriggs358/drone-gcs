@@ -85,6 +85,7 @@
     stopPolling();
     setLink("Not connected.", "muted");
     setAircraftBanner(null);
+    showPhotoState(null);
     el("telemetry").classList.add("skeleton");
     renderSkeleton();
     el("preflight").innerHTML = "";
@@ -139,6 +140,18 @@
     fly.cameraDown = down;
   }
 
+  // Called with nothing whenever the Pi has not just answered: an old "Safe to power
+  // off" must not stay on the page.
+  function showPhotoState(data) {
+    const photos = data && (data.session || data.last_session);
+    const warning = Rules.photoWarning(photos);
+    el("photo-warning").textContent = warning || "";
+    el("photo-warning").classList.toggle("hidden", !warning);
+    const saving = data && Rules.savingMessage(data.saving, photos);
+    el("saving-banner").textContent = saving ? saving.text : "";
+    el("saving-banner").className = `saving-banner ${saving ? saving.tone : "hidden"}`;
+  }
+
   function showThrottle(vehicle) {
     const warning = vehicle && Rules.throttleWarning(vehicle);
     const node = el("throttle-warning");
@@ -168,23 +181,31 @@
   function stopPolling() {
     if (fly.timer) clearInterval(fly.timer);
     fly.timer = null;
+    fly.connection = (fly.connection || 0) + 1;
   }
 
   async function poll() {
     // A slow or hanging request must not let the next tick start another. On a
     // degraded link requests take longer than the interval, and without this
     // they pile up until the browser is doing nothing else.
-    if (fly.polling) return;
+    if (fly.polling) {
+      if (Date.now() - (fly.lastFix || 0) > STALE_AFTER_MS) showPhotoState(null);
+      return;
+    }
     fly.polling = true;
+    const connection = fly.connection;
 
     let data;
     try {
       data = await (await fetch("api/companion/status")).json();
     } catch {
-      return showStale();
+      data = null;
     } finally {
       fly.polling = false;
     }
+    // Disconnected, or connected to something else, while this was on its way.
+    if (connection !== fly.connection) return;
+    if (!data) return showStale();
 
     if (!data.connected) return showStale(data.error, data.reconnecting);
 
@@ -193,6 +214,7 @@
     setAircraftBanner(data);
     showTelemetry(data);
     showCamera(data.camera);
+    showPhotoState(data);
     showThrottle(data.vehicle);
     showUrgentElsewhere(data.urgent);
     fly.armed = data.vehicle.armed;
@@ -204,6 +226,7 @@
   }
 
   function showStale(detail, reconnecting) {
+    showPhotoState(null);
     const age = fly.lastFix ? (Date.now() - fly.lastFix) / 1000 : null;
     if (age === null || age * 1000 > STALE_AFTER_MS) {
       const suffix = reconnecting
@@ -266,7 +289,8 @@
       ["Battery", batteryGauge(v.battery_remaining_pct, v.battery_v)],
       ["GPS", `${v.gps_fix} · ${v.satellites} sats`],
       ["Wind", v.wind_speed_ms != null ? `${v.wind_speed_ms.toFixed(1)} m/s` : "—"],
-      ["Photos", photoCount(s)],
+      ["Photos", photoCount(s) +
+        (data.saving && data.saving.waiting ? ` · ${data.saving.waiting} waiting` : "")],
       ["HDOP", v.hdop == null ? "—" : v.hdop.toFixed(1)],
     ];
 

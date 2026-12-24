@@ -29,6 +29,7 @@ import os
 import queue
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,9 +37,10 @@ from typing import Protocol
 
 from ..planning.geo import haversine_m
 from .camera import Camera
-from .geotag import GeoTag, write_geotag
+from .geotag import GeoTag, add_geotag
 from .camera_guard import GuardedCamera
-from .sessions import GAP_SOURCE, EarlierParts, SessionInfo, next_number
+from .photo_quality import QualityLog, blur_px, problems
+from .sessions import GAP_SOURCE, EarlierParts, SessionInfo, SessionNames
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +49,10 @@ log = logging.getLogger(__name__)
 #: one second is 8 m. Provisional: choose the real value from the delays recorded
 #: in captures.jsonl once the camera has been timed on the Pi.
 MAX_TRIGGER_DELAY_S = float(os.environ.get("DRONE_MAX_TRIGGER_DELAY_S", "1.0"))
+
+#: Memory that photos waiting for the card may use. About 60 photos of 6 MB, or a minute
+#: and a half of the card doing nothing, and a small part of the Pi's 8 GB.
+PHOTO_MEMORY_MB = float(os.environ.get("DRONE_PHOTO_MEMORY_MB", "400"))
 
 
 @dataclass(frozen=True)
@@ -189,13 +195,29 @@ class DistanceTrigger:
 
 @dataclass
 class CaptureStats:
+    #: Safely on the card, not just taken.
     captured: int = 0
     #: Triggers that produced no photo, for whatever reason.
     failed: int = 0
     #: Counted as they arrive, so a stuck camera shows as triggers with no photos.
     triggers: int = 0
+    #: Of the failed ones, photos that were taken but could not be put on the card.
+    unsaved: int = 0
     started_at: float = field(default_factory=time.monotonic)
     last_error: str | None = None
+    quality: QualityLog = field(default_factory=QualityLog)
+    # Photos are taken on one thread and saved on another, and both count here.
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def miss(self, reason: str, count: int = 1, unsaved: bool = False) -> None:
+        with self._lock:
+            self.failed += count
+            self.unsaved += count if unsaved else 0
+            self.last_error = reason
+
+    def save(self) -> None:
+        with self._lock:
+            self.captured += 1
 
     @property
     def elapsed_s(self) -> float:
@@ -206,12 +228,30 @@ class CaptureStats:
         return self.triggers - self.captured - self.failed
 
 
+def _at_once(job: Callable[[], None]) -> None:
+    job()
+
+
+def _rounded(value: float | None, digits: int) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+@dataclass
+class TakenPhoto:
+    """A photo with its position already inside it, waiting to go on the card."""
+
+    name: str
+    jpeg: bytes
+    #: Its line for captures.jsonl.
+    entry: dict
+    taken_s: float
+
+
 def _new_directory(root: Path, name: str) -> Path:
     """Create a folder that did not exist before, adding a number if needed.
 
-    A Pi has no battery-backed clock, so without internet it can boot with an old
-    time and produce a name it has already used. Photos are numbered from 1 in
-    each session, so reusing a folder would overwrite an earlier flight.
+    Photos are numbered from 1 in each session, so reusing a folder would overwrite
+    an earlier flight.
     """
     root.mkdir(parents=True, exist_ok=True)
     attempt = 1
@@ -241,15 +281,14 @@ class CaptureSession:
         filename_prefix: str = "IMG",
         armed: bool = False,
         earlier: EarlierParts | None = None,
+        names: SessionNames | None = None,
+        disk: Callable = _at_once,
     ) -> None:
         self.camera = camera
-        number = next_number(Path(output_root))
         stamp = name or datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
-        self.directory = _new_directory(Path(output_root), stamp)
-        self.images_dir = self.directory / "images"
-        self.images_dir.mkdir()
-        # Photos are finished here, then moved, so images/ never holds half a photo.
-        self.partial_dir = self.directory / "partial"
+        folder, number = (names or SessionNames(Path(output_root))).new(stamp)
+        self._created = False
+        self._use(folder)
         #: Earlier folders of the same flight, when the service restarted mid-air.
         self.earlier = earlier
         self.info = SessionInfo(
@@ -258,24 +297,51 @@ class CaptureSession:
             part=earlier.info.part + 1 if earlier else 1,
             armed=armed,
         )
-        self.info.save(self.directory)
-        self.manifest_path = self.directory / "captures.jsonl"
         self.filename_prefix = filename_prefix
         self.stats = CaptureStats()
+        #: The survey being flown, if there is one. save_plan() keeps it.
+        self.plan: dict | None = None
+        disk(self.create)
+
+    def _use(self, directory: Path) -> None:
+        self.directory = directory
+        self.images_dir = directory / "images"
+        # Photos are finished here, then moved, so images/ never holds half a photo.
+        self.partial_dir = directory / "partial"
+        self.manifest_path = directory / "captures.jsonl"
+
+    def create(self) -> None:
+        """Make the folder. Everything that writes calls this first, so that a card
+        which fails once is tried again rather than costing the whole flight."""
+        if self._created:
+            return
+        if not self.directory.is_dir() or self.images_dir.exists():
+            self._use(_new_directory(self.directory.parent, self.directory.name))
+            if self.info.part == 1:
+                self.info.flight = self.directory.name
+        self.images_dir.mkdir()
+        self._created = True
+        self.info.save(self.directory)
 
     def mark_armed(self) -> None:
-        """This session turned out to be a flight, not shots on the bench."""
+        """This session turned out to be a flight. Call save_info() to keep that."""
         self.info.armed = True
+
+    def save_info(self) -> None:
+        self.create()
         self.info.save(self.directory)
 
     def separate(self) -> None:
-        """Undo joining an earlier flight that turned out to be a different one."""
+        """Undo joining an earlier flight that turned out to be a different one.
+
+        Call save_info() to keep that.
+        """
         self.earlier = None
         self.info.flight, self.info.part = self.directory.name, 1
-        self.info.save(self.directory)
 
     def finish(self) -> None:
         """Mark the flight as properly ended, so a restart does not continue it."""
+        self.create()
         self.info.closed = True
         self.info.save(self.directory)
         try:
@@ -283,10 +349,11 @@ class CaptureSession:
         except OSError:
             pass
 
-    def save_plan(self, plan: dict) -> None:
+    def save_plan(self) -> None:
         """Keep the planned survey with its photos, for the coverage check."""
+        self.create()
         with (self.directory / "plan.json").open("w", encoding="utf-8") as handle:
-            json.dump(plan, handle)
+            json.dump(self.plan, handle)
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -296,90 +363,128 @@ class CaptureSession:
         self.stats.triggers += count
         return first
 
+    # Each of these counts at once, and hands anything for the card to ``disk``, which
+    # may put it off. A card can stall for seconds, and the next photo must not wait.
+
     def miss(
         self,
         event: TriggerEvent,
         reason: str,
         sequence: int | None = None,
         delay_s: float | None = None,
+        disk: Callable = _at_once,
     ) -> None:
         """Record a trigger that no photo was taken for."""
         if sequence is None:
             sequence = self.register()
-        self.stats.failed += 1
-        self.stats.last_error = reason
-        self._write([self._entry(
+        self.stats.miss(reason)
+        entry = self._entry(
             sequence, asdict(event), datetime.now(timezone.utc), None, reason, delay_s
-        )])
+        )
+        disk(lambda: self._write([entry]))
 
-    def miss_unseen(self, sequence: int, image_indexes: list[int], reason: str) -> None:
-        """Record triggers known only from the gap they left in the image numbers.
-
-        Written together: one trip to the card for each would hold up live photos.
-        """
-        self.stats.failed += len(image_indexes)
-        self.stats.last_error = reason
+    def miss_unseen(
+        self, sequence: int, image_indexes: list[int], reason: str, disk: Callable = _at_once
+    ) -> None:
+        """Record triggers known only from the gap they left in the image numbers."""
+        self.stats.miss(reason, len(image_indexes))
         now = datetime.now(timezone.utc)
-        self._write([
+        entries = [
             self._entry(
                 sequence + n,
                 {"lat": None, "lon": None, "image_index": index, "source": GAP_SOURCE},
                 now, None, reason,
             )
             for n, index in enumerate(image_indexes)
-        ])
+        ]
+        disk(lambda: self._write(entries))
 
-    def capture(
+    def capture(self, event: TriggerEvent) -> Path | None:
+        """Take one photo and save it straight away. Returns None on failure."""
+        taken = self.take(event)
+        return None if taken is None else self.save(taken)
+
+    def take(
         self,
         event: TriggerEvent,
         sequence: int | None = None,
         delay_s: float = 0.0,
         start_within_s: float | None = None,
-    ) -> Path | None:
-        """Take one photo for a trigger. Returns the path, or None on failure.
+        disk: Callable = _at_once,
+    ) -> TakenPhoto | None:
+        """Take one photo for a trigger, keeping it in memory. None on failure.
 
         ``delay_s`` is how long the trigger has already waited, and
-        ``start_within_s`` how much longer it may wait for the camera.
+        ``start_within_s`` how much longer it may wait for the camera. The position is
+        put into the photo here, so nothing that happens later can mix them up.
         """
         if sequence is None:
             sequence = self.register()
-        name = f"{self.filename_prefix}_{sequence:04d}.jpg"
-        path, partial = self.images_dir / name, self.partial_dir / name
         captured_at = datetime.now(timezone.utc)
         asked = time.monotonic()
-
         try:
             if start_within_s is not None and isinstance(self.camera, GuardedCamera):
-                self.camera.capture(partial, start_within_s=start_within_s)
+                photo = self.camera.capture(start_within_s=start_within_s)
             else:
-                self.camera.capture(partial)
+                photo = self.camera.capture()
             capture_s = time.monotonic() - asked
             # The camera may have been busy with a preview before it began.
             delay_s += max(0.0, getattr(self.camera, "last_start_s", asked) - asked)
-            write_geotag(
-                partial,
-                GeoTag(
-                    lat=event.lat,
-                    lon=event.lon,
-                    altitude_m=event.alt_msl_m,
-                    yaw_deg=event.yaw_deg,
-                    timestamp=captured_at,
-                    relative_alt_m=event.alt_rel_m,
-                ),
-            )
-            _move_to_disk(partial, path)
+            jpeg = add_geotag(photo.jpeg, GeoTag(
+                lat=event.lat,
+                lon=event.lon,
+                altitude_m=event.alt_msl_m,
+                yaw_deg=event.yaw_deg,
+                timestamp=captured_at,
+                relative_alt_m=event.alt_rel_m,
+            ))
         except Exception as error:  # noqa: BLE001 — one bad frame must not end a flight
-            self.stats.failed += 1
-            self.stats.last_error = str(error)
-            self._write([self._entry(
-                sequence, asdict(event), captured_at, None, str(error), delay_s
-            )])
+            self.miss(event, str(error), sequence, delay_s, disk)
             return None
 
-        self.stats.captured += 1
-        self._write([self._entry(
-            sequence, asdict(event), captured_at, path, None, delay_s, capture_s
-        )])
+        found, blur = problems(photo, self.plan), blur_px(photo, self.plan)
+        self.stats.quality.add(found)
+        entry = self._entry(
+            sequence, asdict(event), captured_at, None, None, delay_s, capture_s
+        )
+        entry.update(
+            exposure_s=photo.exposure_s,
+            gain=_rounded(photo.gain, 2),
+            brightness=_rounded(photo.brightness, 1),
+            white=_rounded(photo.white, 3),
+            blur_px=_rounded(blur, 2),
+            problems=found,
+        )
+        return TakenPhoto(
+            f"{self.filename_prefix}_{sequence:04d}.jpg", jpeg, entry, time.monotonic()
+        )
+
+    def save(self, taken: TakenPhoto) -> Path | None:
+        """Put a photo safely on the card. Returns the path, or None on failure."""
+        path = partial = None
+        try:
+            self.create()
+            path, partial = self.images_dir / taken.name, self.partial_dir / taken.name
+            self.partial_dir.mkdir(exist_ok=True)
+            with partial.open("wb") as handle:
+                handle.write(taken.jpeg)
+            _move_to_disk(partial, path)
+        except Exception as error:  # noqa: BLE001 — e.g. a full card
+            self.stats.miss(f"could not be saved: {error}", unsaved=True)
+            log.warning("%s could not be saved: %s", taken.name, error)
+            taken.entry["error"] = self.stats.last_error
+            path = None
+            try:
+                if partial is not None:
+                    partial.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            self.stats.save()
+            taken.entry["file"] = path.name
+        # From the photo being taken until it was safe, to show how the card copes.
+        taken.entry["save_s"] = round(time.monotonic() - taken.taken_s, 3)
+        self._write([taken.entry])
         return path
 
     def _entry(
@@ -407,6 +512,7 @@ class CaptureSession:
         }
 
     def _write(self, entries: list[dict]) -> None:
+        self.create()
         with self.manifest_path.open("a", encoding="utf-8") as handle:
             handle.write("".join(json.dumps(entry) + "\n" for entry in entries))
             handle.flush()
@@ -432,32 +538,160 @@ def _move_to_disk(partial: Path, path: Path) -> None:
             os.close(folder)
 
 
-class PhotoQueue:
-    """Takes photos on its own thread, in order.
+class _Worker:
+    """Does jobs one at a time, in order, on a thread of its own."""
 
-    A full-size capture takes around a second. Doing that on the thread reading
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._queue: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._unfinished = 0
+
+    @property
+    def idle(self) -> bool:
+        """True once nothing is waiting or being done."""
+        return self._unfinished == 0
+
+    def put(self, job: Callable[[], None]) -> None:
+        with self._lock:
+            self._unfinished += 1
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+                self._thread.start()
+        self._queue.put(job)
+
+    def _run(self) -> None:
+        while True:
+            job = self._queue.get()
+            try:
+                job()
+            except Exception:  # noqa: BLE001 — e.g. a full card; the next may work
+                log.exception("%s: a job failed", self._name)
+            finally:
+                del job  # or its photo would stay in memory until the next one
+                with self._lock:
+                    self._unfinished -= 1
+
+
+class PhotoSaver:
+    """Puts photos on the card in the background, from a limited amount of memory.
+
+    An SD card can stop for several seconds. Photos taken meanwhile wait here. They
+    exist nowhere else, so a power cut loses them: see ``waiting``.
+    """
+
+    def __init__(self, limit_mb: float = PHOTO_MEMORY_MB) -> None:
+        self.limit_bytes = int(limit_mb * 1e6)
+        self._disk = _Worker("photo-saver")
+        #: Over the whole run, so that a new session cannot hide what was lost.
+        self.unsaved = 0
+        self.failed_writes = 0
+        self.last_error: str | None = None
+        self._changed = threading.Condition()
+        self._bytes = 0
+        self._largest = 0
+        self._taken: list[float] = []
+
+    @property
+    def idle(self) -> bool:
+        return self._disk.idle
+
+    def later(self, job: Callable[[], None]) -> None:
+        """Do something with the card, after everything already waiting for it."""
+
+        def run() -> None:
+            try:
+                job()
+            except Exception as error:
+                self.failed_writes += 1
+                self.last_error = str(error)
+                raise
+
+        self._disk.put(run)
+
+    @property
+    def waiting(self) -> int:
+        """Photos in memory that are not safely on the card yet."""
+        return len(self._taken)
+
+    def status(self) -> dict:
+        with self._changed:
+            return {
+                "waiting": len(self._taken),
+                "waiting_mb": round(self._bytes / 1e6, 1),
+                "limit_mb": round(self.limit_bytes / 1e6),
+                "unsaved": self.unsaved,
+                "failed_writes": self.failed_writes,
+                "last_error": self.last_error,
+                "oldest_s": round(time.monotonic() - self._taken[0], 1) if self._taken else 0.0,
+            }
+
+    def wait_for_room(self, within_s: float) -> bool:
+        """Wait until another photo fits. Asked first, so the limit is never passed."""
+        with self._changed:
+            return self._changed.wait_for(
+                lambda: not self._taken or self._bytes + self._largest <= self.limit_bytes,
+                max(0.0, within_s),
+            )
+
+    def save(self, session: CaptureSession, taken: TakenPhoto) -> None:
+        size = len(taken.jpeg)
+        with self._changed:
+            self._bytes += size
+            self._largest = max(self._largest, size)
+            self._taken.append(taken.taken_s)
+
+        def job() -> None:
+            try:
+                session.save(taken)
+            finally:
+                if "file" not in taken.entry or taken.entry["file"] is None:
+                    self.unsaved += 1
+                    self.last_error = session.stats.last_error
+                with self._changed:
+                    self._bytes -= size
+                    self._taken.pop(0)
+                    self._changed.notify_all()
+
+        self.later(job)
+
+
+class PhotoQueue:
+    """Takes photos on its own thread, in order, and has them saved on another.
+
+    A full-size capture takes a third of a second. Doing that on the thread reading
     the flight controller would let triggers pile up unread, and every photo would
     be taken later and later while still carrying its trigger's position. Here
     triggers are timed as they arrive, and any the camera cannot reach in time are
     recorded as missed rather than photographed in the wrong place.
     """
 
-    def __init__(self, max_delay_s: float = MAX_TRIGGER_DELAY_S) -> None:
+    def __init__(
+        self, max_delay_s: float = MAX_TRIGGER_DELAY_S, saver: PhotoSaver | None = None
+    ) -> None:
         self.max_delay_s = max_delay_s
-        self._queue: queue.Queue = queue.Queue()
-        self._thread: threading.Thread | None = None
+        self.saver = saver or PhotoSaver()
+        self._camera = _Worker("photos")
+
+    @property
+    def idle(self) -> bool:
+        """True once every trigger so far is dealt with and everything is on the card."""
+        # In this order: the camera's jobs hand theirs over before they finish.
+        return self._camera.idle and self.saver.idle
 
     def submit(self, session: CaptureSession, event: TriggerEvent) -> None:
         received = time.monotonic()
         sequence = session.register()
-        self._put(lambda: self._take(session, event, sequence, received))
+        self._camera.put(lambda: self._take(session, event, sequence, received))
 
     def submit_lost(self, session: CaptureSession, image_indexes: list[int], reason: str) -> None:
         """Record triggers that never reached the Pi."""
         first = session.register(len(image_indexes))
         log.warning("%d camera trigger(s) lost: %s", len(image_indexes), reason)
-
-        self._put(lambda: session.miss_unseen(first, image_indexes, reason))
+        self._camera.put(
+            lambda: session.miss_unseen(first, image_indexes, reason, self.saver.later)
+        )
 
     def finish(self, session: CaptureSession) -> None:
         """Close a session once its outstanding photos are done."""
@@ -469,41 +703,40 @@ class PhotoQueue:
             )
             session.finish()
 
-        self._put(close)
+        self._camera.put(lambda: self.saver.later(close))
 
     def flush(self, timeout_s: float) -> bool:
-        """Wait for everything queued so far. False if it did not finish in time."""
+        """Wait for everything queued so far, on the card. False if out of time."""
         done = threading.Event()
-        self._put(done.set)
+        self._camera.put(lambda: self.saver.later(done.set))
         return done.wait(timeout_s)
 
     def _take(
         self, session: CaptureSession, event: TriggerEvent, sequence: int, received: float
     ) -> None:
-        failed_before = session.stats.failed
+        room = self.saver.wait_for_room(received + self.max_delay_s - time.monotonic())
         delay = time.monotonic() - received
-        if delay > self.max_delay_s:
+        taken = None
+        if not room:
             session.miss(
-                event, f"camera too slow: {delay:.1f} s behind the trigger", sequence, delay
+                event,
+                f"no memory left: the SD card is not keeping up, with {self.saver.waiting} "
+                "photos waiting",
+                sequence, delay, self.saver.later,
+            )
+        elif delay > self.max_delay_s:
+            session.miss(
+                event, f"camera too slow: {delay:.1f} s behind the trigger",
+                sequence, delay, self.saver.later,
             )
         else:
-            session.capture(event, sequence, delay, self.max_delay_s - delay)
-        if session.stats.failed > failed_before:
+            taken = session.take(
+                event, sequence, delay, self.max_delay_s - delay, self.saver.later
+            )
+        if taken is None:
             log.warning("photo %d missed: %s", sequence, session.stats.last_error)
-
-    def _put(self, job) -> None:
-        self._queue.put(job)
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="photos", daemon=True)
-            self._thread.start()
-
-    def _run(self) -> None:
-        while True:
-            job = self._queue.get()
-            try:
-                job()
-            except Exception:  # noqa: BLE001 — e.g. a full disk; the next may work
-                log.exception("photo handling failed")
+        else:
+            self.saver.save(session, taken)
 
 
 class CaptureService:

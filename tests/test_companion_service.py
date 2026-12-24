@@ -14,6 +14,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from gcs.companion.camera import Photo
+from gcs.companion.capture import PhotoQueue
+
 _svc = importlib.import_module("gcs.companion.service")
 
 
@@ -44,6 +47,7 @@ class _FakeWorker:
         self.last_session = None
         self.service = None
         self._photo_root = photo_root
+        self.photos = PhotoQueue()
 
         from gcs.companion.terrain import SrtmTileCache
         self.terrain = SrtmTileCache(photo_root / "_srtm")
@@ -51,6 +55,7 @@ class _FakeWorker:
     aircraft = "unknown"
     throttle = "unknown"
     urgent = None
+    power_off = {"state": "unknown", "detail": ""}
 
     def is_recording(self, session):
         return session is not None and session is self.session
@@ -79,9 +84,8 @@ def _make_vehicle():
 class _FakeCamera:
     """Even lighter than camera.FakeCamera -- no PIL dependency."""
 
-    def capture(self, path):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_bytes(b"\xff\xd8fake-jpeg-data")
+    def capture(self):
+        return Photo(b"\xff\xd8fake-jpeg-data")
 
     def close(self):
         pass

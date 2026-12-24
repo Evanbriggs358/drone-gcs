@@ -370,7 +370,7 @@ class HangingCamera(FakeCamera):
         super().__init__()
         self.release = threading.Event()
 
-    def capture(self, path):
+    def capture(self):
         self.release.wait(30)
 
 
@@ -417,9 +417,9 @@ def test_a_hung_camera_is_reported_restarted_and_used_again(worker):
 def test_a_late_frame_from_a_hung_camera_never_appears_as_a_photo(worker, tmp_path):
     """Otherwise it could be offloaded with no position."""
     class Late(HangingCamera):
-        def capture(self, path):
-            super().capture(path)
-            FakeCamera.capture(self, path)
+        def capture(self):
+            super().capture()
+            return FakeCamera.capture(self)
 
     late = Late()
     worker.guard = GuardedCamera(late, FakeCamera, timeout_s=0.2)
@@ -435,7 +435,7 @@ def test_a_camera_that_keeps_failing_is_restarted():
     guard = GuardedCamera(FakeCamera(fail_every=1), lambda: healthy)
     for _ in range(3):
         with pytest.raises(RuntimeError):
-            guard.capture("unused.jpg")
+            guard.capture()
     until(lambda: guard.camera is healthy and guard.status()["ok"])
 
 
@@ -450,14 +450,14 @@ def test_a_failed_restart_is_retried():
 
     guard = GuardedCamera(HangingCamera(), reopen, timeout_s=0.05, retry_every_s=0.01)
     with pytest.raises(CameraNotResponding):
-        guard.capture("unused.jpg")
+        guard.capture()
     until(lambda: guard.status()["ok"])
     assert len(attempts) == 3
 
 
 def test_a_real_camera_is_never_replaced_by_the_simulated_one():
     class RealCamera:
-        def capture(self, path):
+        def capture(self):
             time.sleep(1)
 
         def close(self):
@@ -465,7 +465,7 @@ def test_a_real_camera_is_never_replaced_by_the_simulated_one():
 
     guard = GuardedCamera(RealCamera(), FakeCamera, timeout_s=0.05, retry_every_s=0.01)
     with pytest.raises(CameraNotResponding):
-        guard.capture("unused.jpg")
+        guard.capture()
     time.sleep(0.2)
     assert not guard.status()["ok"]
 
@@ -473,7 +473,7 @@ def test_a_real_camera_is_never_replaced_by_the_simulated_one():
 def test_preview_never_delays_a_photo(tmp_path):
     camera = HangingCamera()
     guard = GuardedCamera(camera, lambda: camera, timeout_s=5)
-    photo = threading.Thread(target=lambda: guard.capture(tmp_path / "a.jpg"), daemon=True)
+    photo = threading.Thread(target=lambda: guard.capture(), daemon=True)
     photo.start()
     until(guard._busy.locked)
     with pytest.raises(CameraBusy):
@@ -510,7 +510,7 @@ class StuckPicamera2:
     def cancel_all_and_flush(self):
         self.queue_clear.set()
 
-    def capture_file(self, *_a, **_k):
+    def capture_request(self, *_a, **_k):
         self.queue_clear.wait(30)
 
     def stop(self):
@@ -534,7 +534,7 @@ def test_a_stuck_pi_camera_is_released_so_it_can_be_opened_again(tmp_path):
 
     guard = GuardedCamera(camera, reopen, timeout_s=0.3, retry_every_s=0.01)
     with pytest.raises(CameraNotResponding):
-        guard.capture(tmp_path / "a.jpg")
+        guard.capture()
     until(lambda: guard.status()["ok"])
     assert camera._camera.released
 
@@ -553,7 +553,7 @@ def test_reopening_that_hangs_is_tried_again():
     guard = GuardedCamera(HangingCamera(), reopen, timeout_s=0.05, retry_every_s=0.01,
                           open_timeout_s=0.1)
     with pytest.raises(CameraNotResponding):
-        guard.capture("unused.jpg")
+        guard.capture()
     until(lambda: guard.status()["ok"])
     release.set()
     until(lambda: abandoned.closed)  # so it does not hold the camera
@@ -568,7 +568,7 @@ def test_the_service_restarts_only_for_a_camera_that_once_worked():
                           give_up=lambda: gave_up.append("broke"))
     GuardedCamera(None, no_camera, retry_every_s=0.01, give_up=lambda: gave_up.append("absent"))
     with pytest.raises(CameraNotResponding):
-        broke.capture("unused.jpg")
+        broke.capture()
     until(lambda: gave_up)
     time.sleep(0.2)
     assert gave_up == ["broke"]

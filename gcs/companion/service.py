@@ -54,7 +54,7 @@ from .capture import (
     PhotoQueue,
     TriggerEvent,
 )
-from .sessions import EarlierParts, find_interrupted, load_info
+from .sessions import EarlierParts, SessionNames, find_interrupted, load_info
 from .terrain import SrtmTileCache, handle_terrain_request
 
 log = logging.getLogger(__name__)
@@ -123,6 +123,8 @@ def _clock() -> dict:
 
 #: After a camera trigger, how long the camera is kept free for the next one.
 PREVIEW_QUIET_S = 10.0
+#: Longest to wait for the card when the service stops. The unit file allows more.
+SAVE_ON_STOP_S = 60.0
 
 #: Reconnect if the aircraft says nothing for this long. Heartbeats come at 1 Hz.
 SILENT_LINK_S = 10.0
@@ -219,6 +221,8 @@ class CaptureWorker:
         #: Kept after closing, so failures are still visible once it has landed.
         self.last_session: CaptureSession | None = None
         self.photos = PhotoQueue()
+        self._names: SessionNames | None = None
+        self._interrupted: EarlierParts | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.RLock()
@@ -274,6 +278,8 @@ class CaptureWorker:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        with self._lock:
+            self._session_names()  # now, so that no flight has to wait for the card
         self._thread = threading.Thread(target=self._run, name="capture", daemon=True)
         self._thread.start()
 
@@ -281,7 +287,8 @@ class CaptureWorker:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=5.0)
-        self.photos.flush(timeout_s=5.0)
+        if not self.photos.flush(timeout_s=SAVE_ON_STOP_S):
+            log.error("stopped with %d photos not saved", self.photos.saver.waiting)
 
     # -- sessions ----------------------------------------------------------
 
@@ -296,7 +303,8 @@ class CaptureWorker:
         """Start recording a flight. Any previous session is closed first."""
         with self._lock:
             session = CaptureSession(
-                self.guard, PHOTO_ROOT, name=name, armed=armed, earlier=earlier
+                self.guard, PHOTO_ROOT, name=name, armed=armed, earlier=earlier,
+                names=self._session_names(), disk=self.photos.saver.later,
             )
             trigger = (
                 DistanceTrigger(trigger_distance_m)
@@ -330,13 +338,20 @@ class CaptureWorker:
         log.info("photo session %s started: %s", session.directory.name, reason)
         return session
 
+    def _session_names(self) -> SessionNames:
+        """What was on the card when this service started. Read once: see SessionNames."""
+        if self._names is None:
+            self._names = SessionNames(PHOTO_ROOT)
+            try:
+                self._interrupted = find_interrupted(PHOTO_ROOT)
+            except OSError:
+                log.exception("could not look for an interrupted flight")
+        return self._names
+
     def _resume_flight(self) -> EarlierParts | None:
         """The flight this service was on before it restarted, if there was one."""
-        try:
-            earlier = find_interrupted(PHOTO_ROOT)
-        except OSError:
-            log.exception("could not look for an interrupted flight")
-            return None
+        self._session_names()
+        earlier = self._interrupted
         if earlier is not None and earlier.last_image_index is not None:
             self._last_image = (earlier.last_image_index, "earlier part")
         return earlier
@@ -361,6 +376,7 @@ class CaptureWorker:
             if first and self.session is not None and self.session_automatic:
                 # A trigger beat this heartbeat after a restart in mid-air.
                 self.session.mark_armed()
+                self.photos.saver.later(self.session.save_info)
             elif self.session is None or self.session_automatic:
                 # Already armed the first time it is heard: this service started
                 # in mid-air, so look for the flight it was on.
@@ -378,7 +394,8 @@ class CaptureWorker:
                 self.end_session()
 
         if auto and not was_auto and self.session and self.survey_plan:
-            self.session.save_plan(self.survey_plan)
+            self.session.plan = self.survey_plan
+            self.photos.saver.later(self.session.save_plan)
 
     def _is_duplicate(self, event: TriggerEvent) -> bool:
         """True if this trigger was already announced by the other camera message."""
@@ -407,6 +424,7 @@ class CaptureWorker:
             # Its numbering started again, so this is not the interrupted flight.
             log.warning("image numbers restarted: treating this as a new flight")
             session.separate()
+            self.photos.saver.later(session.save_info)
         return []
 
     def _handle_photos(self, msg) -> None:
@@ -826,7 +844,7 @@ class CaptureWorker:
         if session is None:
             return False
         if session is not self.session:
-            return session.stats.pending > 0
+            return not session.info.closed  # closed only after its last record
         # An automatic session can be left open after test shots on the bench.
         return (
             self.vehicle.armed
@@ -834,6 +852,34 @@ class CaptureWorker:
             or session.stats.pending > 0
             or time.monotonic() - self._last_trigger_s < PREVIEW_QUIET_S
         )
+
+    @property
+    def power_off(self) -> dict:
+        """Whether the Pi's power can be cut without losing a photo.
+
+        "safe" is only ever said when nothing at all is left to do.
+        """
+        def answer(state: str, detail: str) -> dict:
+            return {"state": state, "detail": detail}
+
+        # Held so that disarming and closing the session are seen together or not at all.
+        with self._lock:
+            idle = self.photos.idle
+            armed = self.vehicle.armed or self._was_armed
+            recording = self.is_recording(self.session)
+            heard = self._heard_autopilot and self.vehicle.last_heartbeat_s
+        if not idle:
+            return answer("saving", "photos are still being saved")
+        if armed:
+            return answer("armed", "the drone is armed")
+        if recording:
+            return answer("recording", "photos may still be taken")
+        # The link counts as connected through several seconds of silence.
+        if (not heard or not self.link_status.connected
+                or time.monotonic() - heard > FRESH_S):
+            return answer("unknown", "every photo is saved, but the flight controller is "
+                                     "not answering, so the drone may still be armed")
+        return answer("safe", "every photo is saved")
 
     def preview_blocked_because(self) -> str | None:
         """Survey photos come first: a preview holds the camera."""
@@ -981,7 +1027,8 @@ def _restart_service() -> None:
         while worker.urgent and worker.urgent["state"] == "sending":
             time.sleep(0.2)
         log.error("the camera could not be recovered: restarting the service")
-        worker.photos.flush(timeout_s=3.0)
+        # Photos still in memory would be lost with this process.
+        worker.photos.flush(timeout_s=SAVE_ON_STOP_S)
         os._exit(1)
 
 
@@ -1049,15 +1096,17 @@ def _unregister_mdns() -> None:
 @app.on_event("startup")
 def _startup() -> None:
     PHOTO_ROOT.mkdir(parents=True, exist_ok=True)
-    _register_mdns()
+    # On a thread of its own. Here it would borrow the web server's event loop, and
+    # then wait on that same loop for ever when told to stop.
+    threading.Thread(target=_register_mdns, name="announce", daemon=True).start()
     _load_plan()
     worker.start()
 
 
 @app.on_event("shutdown")
 def _shutdown() -> None:
+    worker.stop()  # first: it saves the photos still in memory
     _unregister_mdns()
-    worker.stop()
 
 
 class SessionRequest(BaseModel):
@@ -1171,7 +1220,8 @@ def status() -> dict:
         **_what_is_real(),
         "clock": _clock(),
         "link": asdict(worker.link_status),
-        "camera": worker.guard.status(),
+        "camera": {**worker.guard.status(), "lens": getattr(worker.camera, "lens", None)},
+        "saving": {**worker.photos.saver.status(), "power_off": worker.power_off},
         "vehicle": {
             "armed": vehicle.armed,
             "mode": vehicle.mode,
@@ -1210,6 +1260,8 @@ def _session_summary(session: CaptureSession | None) -> dict | None:
         "elapsed_s": round(session.stats.elapsed_s, 1),
         "last_error": session.stats.last_error,
         "pending": session.stats.pending,
+        "unsaved": session.stats.unsaved,
+        "quality": session.stats.quality.warnings(),
         # Totals for the whole flight, including folders from before a restart.
         "flight": session.info.flight,
         "part": session.info.part,
@@ -1238,7 +1290,7 @@ def stop_session() -> dict:
     }
 
 
-def _test_camera(simulator: bool) -> tuple[bool, str, str | None]:
+def _test_camera(simulator: bool, plan: dict | None = None) -> tuple[bool, str, str | None]:
     """Take a real photo. Returns whether it worked, what to say, and any warning."""
     if worker.vehicle.armed:
         return False, "Not tested: the aircraft is armed, so the camera is kept for photos", None
@@ -1246,12 +1298,15 @@ def _test_camera(simulator: bool) -> tuple[bool, str, str | None]:
     if worker.camera is None or not camera["ok"]:
         return False, camera["problem"] or "Camera not detected", None
     try:
-        detail, warning = worker.guard.test_photo(PHOTO_ROOT)
+        detail, warning = worker.guard.test_photo(PHOTO_ROOT, plan)
     except CameraBusy:
         return False, "The camera is busy. Check again in a moment", None
     except Exception as error:  # noqa: BLE001 — reported, whatever it was
         return False, f"Test photo failed: {error}", None
 
+    if getattr(worker.camera, "lens", "standard") != "standard":
+        return False, ("This is the wide camera, but surveys are planned for the standard "
+                       "one, so photos and lines would be spaced wrongly"), None
     if type(worker.camera).__name__ == "FakeCamera":
         if not simulator:
             return False, ("Simulated camera. It takes no real photos, and the flight "
@@ -1302,7 +1357,9 @@ def preflight(request: PreflightRequest) -> dict:
     aircraft = worker.aircraft
     if worker.link_status.connected and not worker.vehicle.armed:
         aircraft = worker.wait_for_aircraft(SIMULATOR_ANSWER_S)
-    camera_ok, camera_detail, camera_warning = _test_camera(aircraft == "simulator")
+    camera_ok, camera_detail, camera_warning = _test_camera(
+        aircraft == "simulator", request.plan.model_dump() if request.plan else None
+    )
     settings, waypoints, mission_problem = {}, 0, "The mission could not be read"
     try:
         if worker.vehicle.armed:

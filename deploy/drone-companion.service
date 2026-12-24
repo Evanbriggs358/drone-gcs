@@ -26,6 +26,8 @@ ExecStart=@REPO@/.venv/bin/python -m gcs.companion --host 0.0.0.0 --port 8001
 # quickly, since the capture loop reconnects to the flight controller by itself.
 Restart=always
 RestartSec=3
+# Photos still in memory are saved before it stops, which a slow card can hold up.
+TimeoutStopSec=120
 
 [Install]
 WantedBy=multi-user.target

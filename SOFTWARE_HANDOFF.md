@@ -153,10 +153,14 @@ so it is never powered from two sources.
    Reboot. Check `ls -l /dev/serial0`. It should point to `ttyS0`, or to `ttyAMA0` if
    Bluetooth has been disabled. Use `/dev/serial0` in config either way.
 3. **Camera:** run `rpicam-hello`, then run `PiCameraModule3` for the first time. Expect
-   to fix things. The exposure is locked at 1/2000 s with auto-exposure off and no gain set,
-   so photos may come out too bright or too dark. Test it outdoors.
+   to fix things. **Done Dec 24, 2026** on the standard-lens camera. Exposure is automatic,
+   never slower than 1/1000 s and with gain up to 8 (`EXPOSURE_STEPS` in
+   `gcs/companion/camera.py`). Focus is locked far away. Still to do: test it outdoors, for
+   sharp distant objects and for bright sun.
 4. **Time a full-size capture** and put the real number in `min_capture_interval_s`
-   (`gcs/planning/camera.py`). It is currently a guess of 1.0 s.
+   (`gcs/planning/camera.py`). **Done: 1.5 s** with the 2011 SD card, which stalls for up to
+   6 s. Photos now wait in memory (400 MB at most) while it does. Time it again with a new
+   card before lowering the 1.5 s.
 5. **Flight controller link:** run `python -m gcs.companion` and check `/health` and
    `/status`. If data is corrupted or drops at 921600, try 460800 on both ends.
 6. **Trigger test:** set the camera parameters, take the drone outside with props off, set

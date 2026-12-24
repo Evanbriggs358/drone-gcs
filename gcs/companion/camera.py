@@ -8,17 +8,32 @@ against :class:`FakeCamera`, then swapped for real hardware unchanged.
 
 from __future__ import annotations
 
+import io
 import time
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
+
+
+@dataclass(frozen=True)
+class Photo:
+    """A full-size JPEG, still in memory, and how it was taken."""
+
+    jpeg: bytes
+    exposure_s: float | None = None
+    gain: float | None = None
+    #: Average brightness, 0 (black) to 255 (white).
+    brightness: float | None = None
+    #: Share of the picture that is pure white, 0 to 1.
+    white: float | None = None
+    lens: str = "standard"
 
 
 @runtime_checkable
 class Camera(Protocol):
-    """Anything that can put a JPEG on disk when asked."""
+    """Anything that can take a photo when asked."""
 
-    def capture(self, path: str | Path) -> None:
-        """Capture a full-resolution frame and write it to ``path``."""
+    def capture(self) -> Photo:
+        """Take a full-resolution photo. It touches no disk: see PhotoSaver."""
 
     def capture_preview_bytes(self) -> bytes:
         """Return a low-resolution JPEG preview as bytes."""
@@ -29,7 +44,7 @@ class Camera(Protocol):
 
 
 class FakeCamera:
-    """Writes synthetic JPEGs. For development and simulator testing.
+    """Makes synthetic JPEGs. For development and simulator testing.
 
     Frames carry a visible sequence number so a run can be checked by eye, and
     enough random texture that they compress to a realistic size rather than a
@@ -50,8 +65,10 @@ class FakeCamera:
         self.fail_every = fail_every
         self.captures = 0
         self.closed = False
+        self.exposure_s = 1 / 2000
+        self.brightness = 110.0
 
-    def capture(self, path: str | Path) -> None:
+    def capture(self) -> Photo:
         from PIL import Image, ImageDraw
 
         self.captures += 1
@@ -69,11 +86,11 @@ class FakeCamera:
             draw.line([(i, 0), (i + 40, self.height)], fill=(shade, shade // 2, 90))
         draw.text((10, 10), f"frame {self.captures}", fill=(255, 255, 255))
 
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        image.save(path, "JPEG", quality=90)
+        stream = io.BytesIO()
+        image.save(stream, "JPEG", quality=90)
+        return Photo(stream.getvalue(), self.exposure_s, 1.0, self.brightness, 0.0)
 
     def capture_preview_bytes(self) -> bytes:
-        import io
         from PIL import Image, ImageDraw
 
         image = Image.new("RGB", (320, 240), (60, 70, 85))
@@ -90,6 +107,37 @@ class FakeCamera:
         self.closed = True
 
 
+#: Slowest shutter allowed. At 40 m and 5 m/s it smears the ground by 0.4 pixels.
+SLOWEST_SHUTTER_US = 1000
+#: Brightness boost allowed, out of the sensor's 16. With the slowest shutter this copes
+#: down to about 2,000 lux, a heavily clouded day. More would only turn darkness into
+#: grain, which hides the ground texture that matching photos depends on.
+HIGHEST_GAIN = 8.0
+#: How automatic exposure moves from bright light to dim. In sun the gain stays at 1 and
+#: only the shutter changes, down to 1/10000 s. Below 1/2000 s both give way together,
+#: and after 1/1000 s only the gain does.
+EXPOSURE_STEPS = {
+    "shutter": [100, 500, SLOWEST_SHUTTER_US, SLOWEST_SHUTTER_US],
+    "gain": [1.0, 1.0, 2.0, HIGHEST_GAIN],
+}
+
+
+def limit_exposure(tuning: dict) -> dict:
+    """Put our limits into the camera's tuning. There is no ordinary setting for them."""
+    changed = 0
+    for algorithm in tuning["algorithms"]:
+        if "rpi.agc" in algorithm:
+            agc = algorithm["rpi.agc"]
+            for channel in agc.get("channels", [agc]):
+                channel["exposure_modes"]["normal"] = {
+                    key: list(steps) for key, steps in EXPOSURE_STEPS.items()
+                }
+                changed += 1
+    if not changed:
+        raise RuntimeError("this camera's tuning has no exposure settings to limit")
+    return tuning
+
+
 class PiCameraModule3:
     """Pi Camera Module 3 via picamera2.
 
@@ -102,7 +150,7 @@ class PiCameraModule3:
       unusable frames and there is nothing near the camera to focus on anyway.
     - **Fast shutter.** At mapping speeds the exposure time, not the lens, sets
       sharpness. See ``Camera.motion_blur_px`` in gcs/planning/camera.py for the
-      arithmetic behind choosing one.
+      arithmetic. Exposure is automatic, within ``EXPOSURE_STEPS``.
     """
 
     #: Full sensor resolution of the IMX708.
@@ -112,13 +160,12 @@ class PiCameraModule3:
 
     def __init__(
         self,
-        exposure_time_us: int = 500,        # 1/2000 s
         jpeg_quality: int = 95,
         warmup_s: float = 2.0,
     ) -> None:
-        from picamera2 import Picamera2  # only present on a Raspberry Pi
-
-        self._camera = Picamera2()
+        self._camera, model = self._open()
+        #: "standard" or "wide". They see different amounts of ground.
+        self.lens = "wide" if "wide" in model else "standard"
         config = self._camera.create_still_configuration(
             main={"size": self.FULL_RESOLUTION},
             lores={"size": self.PREVIEW_RESOLUTION},
@@ -130,25 +177,78 @@ class PiCameraModule3:
         self._camera.set_controls({
             "AfMode": 0,          # manual focus
             "LensPosition": 0.0,  # 0 dioptres = infinity
-            "ExposureTime": exposure_time_us,
-            "AeEnable": False,
+            "AeEnable": True,
+            "AeExposureMode": 0,  # "normal", the one limited above
         })
 
         self._camera.start()
-        # The sensor needs a moment before the first frame is properly exposed.
+        # Automatic exposure needs a moment before the first frame is right.
         time.sleep(warmup_s)
+        try:
+            self._check_limits(self._camera.capture_metadata())
+        except Exception:
+            self.close()  # or it could not be opened again
+            raise
 
-    def capture(self, path: str | Path) -> None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._camera.capture_file(str(path))
+    @staticmethod
+    def _open(model: str = "imx708"):
+        """Open the camera with our exposure limits, which depend on the lens fitted.
 
-    def capture_preview(self, path: str | Path) -> None:
-        """Grab the small stream, for the downlink rather than the archive."""
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._camera.capture_file(str(path), name="lores")
+        The limits must be supplied before anything at all is asked of the camera:
+        picamera2 reads them once, the first time it looks for cameras, and silently
+        ignores them afterwards. So this supposes a lens, and starts again if wrong.
+        """
+        from picamera2 import Picamera2  # only present on a Raspberry Pi
+
+        for _ in range(2):
+            tuning = limit_exposure(Picamera2.load_tuning_file(f"{model}.json"))
+            try:
+                camera = Picamera2(tuning=tuning)
+            except IndexError:
+                raise RuntimeError(
+                    "no camera found. Check its ribbon cable with the power off"
+                ) from None
+            found = camera.camera_properties["Model"]
+            if found == model:
+                return camera, model
+            camera.close()
+            model = found
+        raise RuntimeError(f"the camera would not settle on its settings ({model})")
+
+    @staticmethod
+    def _check_limits(details: dict) -> None:
+        """Refuse to go on with limits that were ignored: photos would be blurred."""
+        shutter, gain = details["ExposureTime"], details["AnalogueGain"]
+        if shutter > SLOWEST_SHUTTER_US * 1.05 or gain > HIGHEST_GAIN * 1.05:
+            raise RuntimeError(
+                f"the camera ignored the exposure limits (1/{1e6 / shutter:.0f} s, "
+                f"gain {gain:.1f})"
+            )
+
+    def capture(self) -> Photo:
+        # One request, so the settings and brightness belong to this very picture.
+        request = self._camera.capture_request()
+        try:
+            stream = io.BytesIO()
+            request.save("main", stream, format="jpeg")
+            details = request.get_metadata()
+            width, height = self.PREVIEW_RESOLUTION
+            # The small stream starts with one plain brightness value for each pixel.
+            grey = request.make_array("lores")[:height, :width]
+            brightness, white = float(grey.mean()), float((grey >= 250).mean())
+        finally:
+            request.release()
+        exposure_us = details.get("ExposureTime")
+        return Photo(
+            stream.getvalue(),
+            None if exposure_us is None else exposure_us / 1e6,
+            details.get("AnalogueGain"),
+            brightness,
+            white,
+            self.lens,
+        )
 
     def capture_preview_bytes(self) -> bytes:
-        import io
         stream = io.BytesIO()
         self._camera.capture_file(stream, name="lores", format="jpeg")
         return stream.getvalue()

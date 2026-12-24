@@ -235,6 +235,130 @@ def test_a_failed_pause_sends_the_pilot_to_the_transmitter():
     assert "refused" in refused["text"] and "last reported AUTO" in refused["text"]
 
 
+def saving(state, waiting=0, mb=0, **more):
+    return {"waiting": waiting, "waiting_mb": mb, "limit_mb": 400, **more,
+            "power_off": {"state": state, "detail": "why"}}
+
+
+FLOWN = {"captured": 85}
+
+
+@pytest.mark.parametrize("state", ["saving", "armed", "recording", "unknown", "new state"])
+def test_safe_to_power_off_is_only_said_when_the_pi_says_it(state):
+    for waiting in (0, 3):
+        said = call("savingMessage", saving(state, waiting), FLOWN)
+        assert said is None or "afe to power off" not in said["text"]
+    assert call("savingMessage", saving("safe"), FLOWN)["text"].startswith("Safe to power off.")
+
+
+@pytest.mark.parametrize("nothing", [None, {}, {"waiting": 0}])
+def test_an_older_pi_service_never_looks_safe(nothing):
+    assert call("savingMessage", nothing, FLOWN) is None
+
+
+def test_waiting_photos_are_counted():
+    assert "1 photo waiting" in call("savingMessage", saving("saving", 1), FLOWN)["text"]
+    said = call("savingMessage", saving("saving", 40, 250), FLOWN)
+    assert "40 photos waiting" in said["text"] and "not keeping up" in said["text"]
+    assert said["tone"] == "bad"
+
+
+def test_photos_that_could_not_be_saved_are_never_hidden():
+    lost = {"unsaved": 5, "last_error": "card full"}
+    for state, waiting, warned in (
+        ("safe", 0, False), ("armed", 0, False), ("recording", 0, False),
+        ("saving", 1, True), ("saving", 0, True), ("unknown", 0, True),
+    ):
+        said = call("savingMessage", saving(state, waiting, **lost), FLOWN)
+        assert "5 photos could NOT be saved: card full" in said["text"] and said["tone"] == "bad"
+        assert ("ot power off" in said["text"].replace("NOT POWER OFF", "not power off")) is warned
+        assert "Every photo is saved" not in said["text"]
+
+
+def test_missing_photo_records_are_reported():
+    said = call("savingMessage", saving("safe", failed_writes=1, last_error="card"), FLOWN)
+    assert "INCOMPLETE" in said["text"] and said["tone"] == "bad"
+
+
+PAGE = """
+const nodes = {}, replies = [], ticks = [];
+const node = () => new Proxy({ textContent: "", innerHTML: "", className: "", value: "", dataset: {},
+  classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, style: {},
+  handlers: {}, addEventListener(kind, does) { this.handlers[kind] = does; },
+  querySelector: () => node(), querySelectorAll: () => [], appendChild() {} },
+  { get: (o, k) => k in o ? o[k] : () => node() });
+globalThis.document = { getElementById: (id) => nodes[id] = nodes[id] || node(),
+  querySelector: () => node(), querySelectorAll: () => [], createElement: () => node(),
+  addEventListener() {} };
+globalThis.window = globalThis; globalThis.addEventListener = () => {};
+globalThis.localStorage = { getItem: () => null, setItem() {} };
+globalThis.toast = () => {};
+globalThis.setInterval = (does) => { ticks.push(does); return 1; };
+globalThis.clearInterval = () => { ticks.length = 0; };
+const anything = new Proxy(function () {}, { set: () => true, apply: () => anything,
+  get: (_, k) => k === Symbol.toPrimitive ? () => "" : k === "then" ? undefined : anything });
+globalThis.planner = globalThis.L = anything;
+const health = { camera: "c", free_disk_gb: 1, link: { connected: true }, aircraft: "real" };
+globalThis.fetch = (url) => url !== "api/companion/status"
+  ? Promise.resolve({ ok: true, json: async () => ({ url: "u", health }) })
+  : new Promise((yes) => replies.push((data) => yes({ ok: true, json: async () => data })));
+const settle = () => new Promise((r) => setTimeout(r, 5));
+const good = { connected: true, link: { connected: true }, camera: { ok: true }, last_session: {},
+  vehicle: { mode: "LAND", armed: false, satellites: 9, gps_fix: "FIX", messages: [] },
+  saving: { waiting: 0, waiting_mb: 0, limit_mb: 400, power_off: { state: "safe", detail: "" } } };
+"""
+
+
+def page(steps):
+    """Run the real fly.js with a stand-in browser."""
+    script = "\n".join([
+        RULES.read_text(encoding="utf-8"), PAGE,
+        RULES.with_name("fly.js").read_text(encoding="utf-8"),
+        "(async () => {", steps, "})();",
+    ])
+    out = subprocess.run([NODE, "-"], input=script, capture_output=True, text=True,
+                         encoding="utf-8")
+    assert out.returncode == 0, out.stderr[-1500:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+CONNECT = """
+  nodes["btn-connect"].handlers.click(); await settle();
+"""
+
+
+def test_a_late_answer_after_disconnecting_never_says_safe():
+    said = page(CONNECT + """
+  replies.shift()(good); await settle();
+  const before = nodes["saving-banner"].textContent;
+  ticks.at(-1)(); await settle();   // a request goes out...
+  nodes["btn-disconnect"].handlers.click(); await settle();
+  while (replies.length) replies.shift()(good);  // ...and is answered too late
+  await settle();
+  console.log(JSON.stringify([before, nodes["saving-banner"].textContent]));
+  process.exit(0);
+""")
+    assert said[0].startswith("Safe to power off") and said[1] == ""
+
+
+def test_a_lost_link_clears_the_saving_message():
+    said = page(CONNECT + """
+  replies.shift()(good); await settle();
+  const before = nodes["saving-banner"].textContent;
+  ticks.at(-1)(); await settle(); replies.shift()({ connected: false }); await settle();
+  console.log(JSON.stringify([before, nodes["saving-banner"].textContent]));
+  process.exit(0);
+""")
+    assert said[0].startswith("Safe to power off") and said[1] == ""
+
+
+def test_bad_photos_are_described():
+    assert call("photoWarning", {"quality": []}) is None and call("photoWarning", None) is None
+    said = call("photoWarning", {"quality": [
+        {"kind": "blurry", "recent": 4, "recent_of": 10, "total": 9, "checked": 30}]})
+    assert "BLURRED" in said and "4 of the last 10" in said and "9 of 30" in said
+
+
 def test_the_pause_button_asks_for_brake():
     assert 'sendMode("BRAKE", "Pause")' in RULES.with_name("fly.js").read_text(encoding="utf-8")
 

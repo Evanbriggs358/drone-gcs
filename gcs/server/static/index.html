@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>drone-gcs</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<link rel="stylesheet" href="style.css?v=10">
+<link rel="stylesheet" href="style.css?v=11">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script type="importmap">
 {
@@ -21,6 +21,8 @@
 <div id="banners">
   <div id="sim-banner" class="sim-banner hidden" role="status"><b></b> <span></span></div>
   <div id="camera-banner" class="camera-banner hidden" role="alert"></div>
+  <div id="photo-warning" class="camera-banner hidden" role="alert"></div>
+  <div id="saving-banner" class="saving-banner hidden" role="status"></div>
   <div id="throttle-warning" class="camera-banner hidden" role="alert"></div>
   <div id="paused-banner" class="paused-banner hidden" role="status"></div>
 </div>
@@ -334,8 +336,8 @@ function toast(message, tone) {
 </script>
 <script src="planner.js?v=8"></script>
 <script src="plan.js?v=8"></script>
-<script src="rules.js?v=6"></script>
-<script src="fly.js?v=13"></script>
+<script src="rules.js?v=7"></script>
+<script src="fly.js?v=14"></script>
 <script type="module" src="app.js?v=16"></script>
 </body>
 </html>

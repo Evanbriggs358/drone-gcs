@@ -55,6 +55,9 @@ header h1 { margin: 0; font-size: 16px; letter-spacing: .3px; }
 /* Always in view: only the area below them scrolls. */
 #banners { flex: none; }
 
+.saving-banner { background: #1d4f8c; color: #fff; padding: 10px 20px; font-size: 14px; }
+.saving-banner.good { background: #1a6b35; }
+.saving-banner.bad { background: #a3261f; }
 .paused-banner { background: #1d4f8c; color: #fff; padding: 10px 20px; font-size: 14px; }
 
 /* Photos are being missed right now. */

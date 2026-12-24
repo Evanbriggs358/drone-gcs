@@ -159,7 +159,67 @@ var Rules = (function () {
     };
   }
 
+  /* What to say about photos not yet on the Pi's card, or null. `photos` is the current or
+   * last session. "Safe to power off" appears only when the Pi itself says so: silence,
+   * an older Pi service or a lost link must never look like it. */
+  function savingMessage(saving, photos) {
+    if (!saving || !saving.power_off) return null;
+    var state = saving.power_off.state, waiting = saving.waiting;
+    // Counted since the Pi started, so a new session cannot hide what was lost.
+    var lost = "";
+    if (saving.unsaved) lost = " " + count(saving.unsaved) + " could NOT be saved";
+    if (saving.failed_writes) {
+      lost += (lost ? ", and " : " ") + "the photo records are INCOMPLETE";
+    }
+    if (lost) lost += ": " + saving.last_error + ".";
+    if (state === "saving" && waiting) {
+      var full = saving.waiting_mb > saving.limit_mb / 2
+        ? " The card is not keeping up: photos will be missed once the memory is full." : "";
+      return { tone: full || lost ? "bad" : "info", text: "DO NOT POWER OFF THE PI: " +
+        count(waiting) + " waiting to be saved." + full + lost };
+    }
+    if (!lost && !photos) return null;
+    if (state === "armed" || state === "recording") {
+      return lost ? { tone: "bad", text: lost.trim() } : null;
+    }
+    if (state === "safe") {
+      return { tone: lost ? "bad" : "good",
+        text: "Safe to power off." + (lost || " Every photo is saved.") };
+    }
+    if (state === "saving") {
+      return { tone: lost ? "bad" : "info",
+        text: "DO NOT POWER OFF THE PI: it is still finishing." + lost };
+    }
+    return { tone: lost ? "bad" : "info",
+      text: "Do not power off yet: " + saving.power_off.detail + "." + lost };
+  }
+
+  function count(n) {
+    return n + (n === 1 ? " photo" : " photos");
+  }
+
+  var PHOTO_PROBLEMS = {
+    dark: ["TOO DARK", "The camera is at its limit, so wait for more light"],
+    bright: ["TOO BRIGHT", "Parts may be pure white, with nothing to match"],
+    blurry: ["TOO BLURRED for the planned speed", "Fly slower or higher, or wait for more light"],
+  };
+
+  /* What to say if photos are coming out badly, or null. */
+  function photoWarning(photos) {
+    var found = ((photos && photos.quality) || []).filter(function (q) {
+      return PHOTO_PROBLEMS[q.kind];
+    });
+    if (!found.length) return null;
+    return found.map(function (q) {
+      var words = PHOTO_PROBLEMS[q.kind];
+      return "PHOTOS " + words[0] + ": " + q.recent + " of the last " + q.recent_of + ", " +
+        q.total + " of " + q.checked + " this flight. " + words[1] + ".";
+    }).join(" ");
+  }
+
   return {
+    savingMessage: savingMessage,
+    photoWarning: photoWarning,
     aircraftBanner: aircraftBanner,
     missionFrom: missionFrom,
     uploadProblem: uploadProblem,

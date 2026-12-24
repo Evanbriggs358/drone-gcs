@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import io
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -109,14 +111,15 @@ class PiCamera(FakeCamera):
         super().__init__()
         self.colour, self.damage, self.error = colour, damage, error
 
-    def capture(self, path):
+    def capture(self):
         if self.error:
             raise RuntimeError(self.error)
-        super().capture(path)
+        photo = super().capture()
         if self.colour is not None:
-            Image.new("RGB", (640, 480), (self.colour,) * 3).save(path, "JPEG")
-        if self.damage:
-            path.write_bytes(path.read_bytes()[:2000])
+            stream = io.BytesIO()
+            Image.new("RGB", (640, 480), (self.colour,) * 3).save(stream, "JPEG")
+            photo = replace(photo, jpeg=stream.getvalue())
+        return replace(photo, jpeg=photo.jpeg[:2000]) if self.damage else photo
 
 
 @pytest.fixture()

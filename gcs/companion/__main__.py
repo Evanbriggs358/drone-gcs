@@ -42,6 +42,9 @@ def main() -> None:
         host=args.host,
         port=args.port,
         log_level="warning",
+        # A laptop that went out of range mid-download must not hold up the shutdown,
+        # which is when the photos still in memory are saved.
+        timeout_graceful_shutdown=5,
     )
 
 
