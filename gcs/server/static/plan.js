@@ -37,6 +37,9 @@
     });
   }
 
+  // A banner appearing above the map changes its size.
+  new ResizeObserver(() => map.invalidateSize()).observe(document.getElementById("map"));
+
   L.tileLayer(
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     { maxZoom: 21, attribution: "Imagery &copy; Esri" }
@@ -308,8 +311,7 @@
     state.grid = L.polyline(lines, { color: "#ffcc44", weight: 2, opacity: 0.9 }).addTo(map);
 
     // The geofence the aircraft will be given. Drawn dashed and red so it reads
-    // as a limit rather than part of the plan, and sitting outside the flight
-    // lines because turns overshoot the last waypoint.
+    // as a limit rather than part of the plan. It is exactly the area drawn.
     if (plan.fence) {
       const enclosed = plan.fence.encloses_flight;
       state.fence = L.polygon(plan.fence.vertices, {
@@ -324,8 +326,7 @@
         .bindTooltip(
           enclosed
             ? `Geofence — the whole flight stays inside. Ceiling ${plan.fence.max_altitude_m} m.`
-            : `Geofence — ${plan.fence.waypoints_outside} waypoints fall OUTSIDE. ` +
-              "This would abort the mission.",
+            : "Geofence — the flight does not fit safely inside. It cannot be uploaded.",
           { sticky: true }
         );
     }

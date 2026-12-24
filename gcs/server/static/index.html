@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>drone-gcs</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=9">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script type="importmap">
 {
@@ -18,8 +18,11 @@
 </head>
 <body>
 
-<div id="sim-banner" class="sim-banner hidden" role="status"><b></b> <span></span></div>
-<div id="camera-banner" class="camera-banner hidden" role="alert"></div>
+<div id="banners">
+  <div id="sim-banner" class="sim-banner hidden" role="status"><b></b> <span></span></div>
+  <div id="camera-banner" class="camera-banner hidden" role="alert"></div>
+  <div id="throttle-warning" class="camera-banner hidden" role="alert"></div>
+</div>
 
 <header>
   <h1>drone&#8209;gcs</h1>
@@ -100,11 +103,11 @@
         </label>
         <label class="check-label">
           <input type="checkbox" id="in-keep-inside" checked>
-          <span>Stay inside the boundary</span>
+          <span>Keep 5 m inside the boundary</span>
         </label>
         <p id="keep-inside-note" class="hint-block">
-          Flight lines stop short of the edge so the turn overshoot stays inside.
-          Leave on when the boundary marks trees, wires, or a property line.
+          Lines and turns stay at least 5 m inside, in case wind or GPS drift pushes
+          the drone. If off, it may come right up to the edge, but never past it.
         </p>
         <label>Expected wind
           <span class="value-out" id="out-wind">0 m/s</span>
@@ -328,10 +331,10 @@ function toast(message, tone) {
   }, 3200);
 }
 </script>
-<script src="planner.js?v=6"></script>
-<script src="plan.js?v=7"></script>
-<script src="rules.js?v=3"></script>
-<script src="fly.js?v=11"></script>
+<script src="planner.js?v=7"></script>
+<script src="plan.js?v=8"></script>
+<script src="rules.js?v=4"></script>
+<script src="fly.js?v=12"></script>
 <script type="module" src="app.js?v=16"></script>
 </body>
 </html>

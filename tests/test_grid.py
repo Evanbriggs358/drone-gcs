@@ -56,11 +56,6 @@ class TestGeometry:
             start_of_next = (wps[i + 2].lat, wps[i + 2].lon)
             assert haversine_m(end_of_line, start_of_next) < plan.line_spacing_m * 1.5
 
-    def test_edge_margin_extends_lines_past_the_polygon(self):
-        without = plan_survey(square(200.0), CAM, replace_margin(BASE, 0.0))
-        with_margin = plan_survey(square(200.0), CAM, replace_margin(BASE, 25.0))
-        assert with_margin.path_length_m > without.path_length_m
-
     def test_concave_polygon_is_clipped_not_bridged(self):
         """An L-shape must not have lines flying across the missing quadrant."""
         square_plan = plan_survey(square(200.0), CAM, BASE)
@@ -132,10 +127,6 @@ class TestValidation:
 
 # -- helpers ---------------------------------------------------------------
 # SurveyParams is frozen, so variants are built by replacement.
-
-def replace_margin(p: SurveyParams, margin: float) -> SurveyParams:
-    return SurveyParams(**{**vars(p), "edge_margin_m": margin, "keep_inside": False})
-
 
 def replace_pattern(p: SurveyParams, pattern: Pattern) -> SurveyParams:
     return SurveyParams(**{**vars(p), "pattern": pattern})

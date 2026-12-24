@@ -50,21 +50,17 @@ class SurveyParams:
     auto_heading: bool = False
     pattern: Pattern = Pattern.NADIR
 
-    #: Keep the entire flight inside the drawn boundary, including the overshoot
-    #: when the aircraft decelerates into a turn.
+    #: Keep the lines, the turn overshoot and the hops between lines at least
+    #: ``edge_clearance_m`` inside the drawn boundary, which is also the fence.
     #:
     #: Default because a drawn boundary usually means something physical — trees,
-    #: wires, a property line — and flying outside it is not a data-quality
-    #: question but a crash. The cost is thinner coverage at the very edge, since
-    #: the outermost photos then have neighbours on one side only.
+    #: wires, a property line — and wind or GPS drift must not carry the aircraft
+    #: into it. The cost is thinner coverage at the very edge.
     #:
-    #: Set False only when the boundary marks an area of interest with open space
-    #: around it, and better edge reconstruction is worth flying beyond it.
+    #: Set False to give up that spare room: the flight still stays inside, but may
+    #: come right up to the edge.
     keep_inside: bool = True
-
-    #: How far to extend each line past the boundary. Ignored when
-    #: ``keep_inside`` is set, which insets instead.
-    edge_margin_m: float = 15.0
+    edge_clearance_m: float = 5.0
 
     #: Deceleration the aircraft achieves entering a turn. ArduPilot's default
     #: waypoint acceleration is around 2.5 m/s^2.
@@ -80,9 +76,8 @@ class SurveyParams:
         """How far past a line-end waypoint the aircraft actually travels.
 
         Stopping distance at cruise plus the waypoint acceptance radius. At
-        8 m/s this is around 15 m; at 17 m/s nearer 60. Flight lines are held
-        this far inside the boundary so the overshoot lands on it rather than
-        beyond it.
+        8 m/s this is around 15 m; at 17 m/s nearer 60. Flight lines end this
+        much sooner so the overshoot stays inside too.
         """
         return (
             self.ground_speed_ms**2 / (2.0 * self.turn_accel_ms2)
@@ -90,9 +85,9 @@ class SurveyParams:
         )
 
     @property
-    def effective_margin_m(self) -> float:
-        """Signed distance applied to each line end. Negative shortens."""
-        return -self.turn_overshoot_m if self.keep_inside else self.edge_margin_m
+    def clearance_m(self) -> float:
+        """How far from the drawn boundary the whole flight must stay."""
+        return self.edge_clearance_m if self.keep_inside else 0.0
 
 
 @dataclass(frozen=True)
@@ -113,6 +108,9 @@ class SurveyPlan:
     gsd_cm_per_px: float
     photo_spacing_m: float
     line_spacing_m: float
+    #: Every line, overshoot and hop between lines keeps the clearance asked for.
+    #: Can be False when the area has a notch that a hop would have to cross.
+    clear_of_edge: bool = True
     #: The heading actually used, which may differ from the requested one when
     #: auto_heading chose it.
     resolved_heading_deg: float = 0.0
@@ -165,7 +163,7 @@ def plan_survey(
     photo_spacing = camera.photo_spacing_m(params.altitude_m, params.front_overlap)
 
     heading = (
-        optimal_heading_deg(local, line_spacing, params.effective_margin_m)
+        optimal_heading_deg(local, line_spacing, params.clearance_m, params.turn_overshoot_m)
         if params.auto_heading
         else params.heading_deg
     )
@@ -176,7 +174,9 @@ def plan_survey(
     all_lines: list[tuple[Point, Point]] = []
     for heading in headings:
         all_lines.extend(
-            _flight_lines(local, heading, line_spacing, params.effective_margin_m)
+            _flight_lines(
+                local, heading, line_spacing, params.clearance_m, params.turn_overshoot_m
+            )
         )
 
     waypoints: list[Waypoint] = []
@@ -196,6 +196,11 @@ def plan_survey(
     )
 
     warnings = _check(camera, params, photo_spacing)
+    clear = _keeps_clear(all_lines, local, params.clearance_m, params.turn_overshoot_m)
+    if not all_lines:
+        warnings.insert(0, NO_ROOM)
+    elif not clear:
+        warnings.insert(0, NOT_CLEAR)
 
     endurance = batteries = best_speed = None
     if airframe is not None and battery is not None:
@@ -221,6 +226,7 @@ def plan_survey(
         gsd_cm_per_px=camera.gsd_cm_per_px(params.altitude_m),
         photo_spacing_m=photo_spacing,
         line_spacing_m=line_spacing,
+        clear_of_edge=clear,
         resolved_heading_deg=heading,
         warnings=warnings,
         endurance_min=endurance,
@@ -294,32 +300,43 @@ def _check(camera: Camera, params: SurveyParams, photo_spacing: float) -> list[s
 
     if params.keep_inside:
         warnings.append(
-            f"Staying inside the boundary: flight lines stop "
-            f"{params.turn_overshoot_m:.0f} m short of the edge so the turn "
-            f"overshoot lands inside it. Coverage thins at the very perimeter."
+            f"The flight, turns included, stays at least {params.clearance_m:.0f} m inside "
+            f"the fence. Lines end {params.clearance_m + params.turn_overshoot_m:.0f} m or "
+            "more from the edge, so coverage thins at the very perimeter."
         )
-        # The inset grows with the square of speed, so a fast survey of a small
-        # area can lose most of it.
-        if params.turn_overshoot_m > 40.0:
-            warnings.append(
-                f"At {params.ground_speed_ms:.0f} m/s the aircraft needs "
-                f"{params.turn_overshoot_m:.0f} m to turn around, so a wide "
-                "strip of the boundary goes unflown. Slow down to reclaim it."
-            )
-    elif params.edge_margin_m > 0:
+    else:
         warnings.append(
-            f"Flight lines extend {params.edge_margin_m:.0f} m BEYOND the drawn "
-            "boundary for better edge coverage. Only safe if there is clear "
-            "space around the area."
+            "The flight stays inside the fence but may come right up to it, so wind or "
+            "GPS drift could set the fence off."
+        )
+    # This grows with the square of speed, so a fast survey of a small area can
+    # lose most of it.
+    if params.turn_overshoot_m > 40.0:
+        warnings.append(
+            f"At {params.ground_speed_ms:.0f} m/s the aircraft needs "
+            f"{params.turn_overshoot_m:.0f} m to turn around, so a wide "
+            "strip of the boundary goes unflown. Slow down to reclaim it."
         )
 
     return warnings
 
 
+NO_ROOM = (
+    "This area is too small to survey at this speed. Draw a larger area or fly slower."
+)
+NOT_CLEAR = (
+    "Between two lines the drone would pass too close to the edge, or outside it. "
+    "Try another line direction, or split the area into two surveys."
+)
+
+
 def _flight_lines(
-    polygon: list[Point], heading_deg: float, spacing: float, margin: float
+    polygon: list[Point], heading_deg: float, spacing: float, clearance: float,
+    overshoot: float,
 ) -> list[tuple[Point, Point]]:
     """Parallel lines at ``heading_deg`` clipped to the polygon, in serpentine order.
+
+    Each line and the overshoot past both its ends stay ``clearance`` from every edge.
 
     Works by rotating the polygon so the lines become horizontal, sweeping
     horizontal scanlines across it, then rotating the results back.
@@ -335,11 +352,10 @@ def _flight_lines(
     y = y_min + spacing / 2.0
     flip = False
     while y <= y_max:
-        for x0, x1 in _scanline_spans(rotated, y):
-            start, end = x0 - margin, x1 + margin
-            # A negative margin shortens the line. Where the polygon is narrower
-            # than twice the inset the line disappears entirely — correct, since
-            # there is no room to fly it and still turn inside the boundary.
+        for x0, x1 in _clear_spans(rotated, y, clearance):
+            start, end = x0 + overshoot, x1 - overshoot
+            # Where the polygon is too narrow the line disappears entirely —
+            # correct, since there is no room to fly it and still turn.
             if end - start < 1.0:
                 continue
             a, b = (start, y), (end, y)
@@ -376,6 +392,98 @@ def _scanline_spans(polygon: list[Point], y: float) -> list[tuple[float, float]]
     ]
 
 
+def _clear_spans(
+    polygon: list[Point], y: float, clearance: float
+) -> list[tuple[float, float]]:
+    """The parts of the horizontal line at ``y`` that are inside the polygon and at
+    least ``clearance`` from every edge of it."""
+    spans = _scanline_spans(polygon, y)
+    if clearance <= 0:
+        return spans
+    for i, start in enumerate(polygon):
+        near = _near_edge(start, polygon[(i + 1) % len(polygon)], y, clearance)
+        if near is None:
+            continue
+        spans = [
+            part
+            for x0, x1 in spans
+            for part in ((x0, min(x1, near[0])), (max(x0, near[1]), x1))
+            if part[1] > part[0]
+        ]
+    return spans
+
+
+def _near_edge(p: Point, q: Point, y: float, reach: float) -> tuple[float, float] | None:
+    """Where the horizontal line at ``y`` is within ``reach`` of the edge from p to q.
+
+    The region around an edge is convex, so it is always one unbroken stretch.
+    """
+    found: list[float] = []
+    for x, end_y in (p, q):  # the round ends
+        across = reach**2 - (y - end_y) ** 2
+        if across > 0:
+            found += [x - across**0.5, x + across**0.5]
+    length = hypot(q[0] - p[0], q[1] - p[1])
+    if length > 0:  # the straight sides
+        ux, uy = (q[0] - p[0]) / length, (q[1] - p[1]) / length
+        low, high = float("-inf"), float("inf")
+        # Along the edge from 0 to its length, and across it from -reach to reach.
+        for slope, offset, least, most in (
+            (ux, (y - p[1]) * uy, 0.0, length),
+            (uy, -(y - p[1]) * ux, -reach, reach),
+        ):
+            if abs(slope) < 1e-9:
+                if not least < offset < most:
+                    low, high = 1.0, 0.0
+                continue
+            a, b = sorted(((least - offset) / slope, (most - offset) / slope))
+            low, high = max(low, p[0] + a), min(high, p[0] + b)
+        if low < high:
+            found += [low, high]
+    return (min(found), max(found)) if found else None
+
+
+def _keeps_clear(
+    lines: list[tuple[Point, Point]], polygon: list[Point], clearance: float,
+    overshoot: float,
+) -> bool:
+    """Whether the hops between lines, and the overshoots, stay clear of every edge."""
+    overshoot -= 0.01  # it may end exactly on the limit, which rounding would fail
+    legs = []
+    for i, (start, end) in enumerate(lines):
+        length = hypot(end[0] - start[0], end[1] - start[1])
+        ox = (end[0] - start[0]) / length * overshoot
+        oy = (end[1] - start[1]) / length * overshoot
+        legs.append(((start[0] - ox, start[1] - oy), (end[0] + ox, end[1] + oy)))
+        if i + 1 < len(lines):
+            legs.append((end, lines[i + 1][0]))
+            legs.append((legs[-2][1], lines[i + 1][0]))  # coming back from the overshoot
+    return all(
+        _segment_gap(a, b, p, polygon[(i + 1) % len(polygon)]) > max(clearance - 0.01, 0.0)
+        for a, b in legs
+        for i, p in enumerate(polygon)
+    )
+
+
+def _segment_gap(a: Point, b: Point, p: Point, q: Point) -> float:
+    """Shortest distance between two straight pieces. Zero if they cross."""
+
+    def side(o: Point, m: Point, n: Point) -> float:
+        return (m[0] - o[0]) * (n[1] - o[1]) - (m[1] - o[1]) * (n[0] - o[0])
+
+    def from_point(c: Point, m: Point, n: Point) -> float:
+        dx, dy = n[0] - m[0], n[1] - m[1]
+        square = dx * dx + dy * dy
+        t = ((c[0] - m[0]) * dx + (c[1] - m[1]) * dy) / square if square else 0.0
+        t = max(0.0, min(1.0, t))
+        return hypot(c[0] - m[0] - t * dx, c[1] - m[1] - t * dy)
+
+    if side(a, b, p) * side(a, b, q) < 0 and side(p, q, a) * side(p, q, b) < 0:
+        return 0.0
+    return min(from_point(a, p, q), from_point(b, p, q),
+               from_point(p, a, b), from_point(q, a, b))
+
+
 def _points_along(start: Point, end: Point, spacing: float) -> list[Point]:
     """Evenly spaced points from ``start`` to ``end`` inclusive of the start."""
     length = hypot(end[0] - start[0], end[1] - start[1])
@@ -401,26 +509,25 @@ def _path_length(lines: list[tuple[Point, Point]]) -> float:
 
 
 def optimal_heading_deg(
-    polygon: list[Point], line_spacing: float, margin: float
+    polygon: list[Point], line_spacing: float, clearance: float, overshoot: float
 ) -> float:
     """Heading that maximises total flight-line coverage after the inset.
 
+    One whose hops between lines stay clear of the edge always beats one whose do not.
+
     Tries every integer heading from 0 to 179 and picks the one where the
-    actual flight lines — clipped to the polygon and shortened by the margin —
+    actual flight lines — clipped to the polygon and kept clear of its edges —
     cover the most total length.  Total covered area is proportional to total
     line length times line spacing, so maximising line length maximises
     coverage.
     """
-    best_heading = 0.0
-    best_length = -1.0
-
+    best = (False, -1.0, 0.0)
     for deg in range(180):
-        lines = _flight_lines(polygon, float(deg), line_spacing, margin)
-        total = sum(
-            hypot(b[0] - a[0], b[1] - a[1]) for a, b in lines
-        )
-        if total > best_length:
-            best_length = total
-            best_heading = float(deg)
-
-    return best_heading
+        lines = _flight_lines(polygon, float(deg), line_spacing, clearance, overshoot)
+        total = sum(hypot(b[0] - a[0], b[1] - a[1]) for a, b in lines)
+        if best[0] and total <= best[1]:
+            continue  # it could not win, so skip the slower check
+        clear = bool(lines) and _keeps_clear(lines, polygon, clearance, overshoot)
+        if (clear, total) > best[:2]:
+            best = (clear, total, float(deg))
+    return best[2]

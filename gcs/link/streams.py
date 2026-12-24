@@ -32,6 +32,7 @@ TELEMETRY_RATES_HZ: dict[str, float] = {
     "SYS_STATUS": 2.0,           # battery, sensor health
     "MISSION_CURRENT": 1.0,      # survey progress
     "EXTENDED_SYS_STATE": 2.0,   # on the ground or in the air
+    "RC_CHANNELS": 2.0,          # where the throttle stick is
 }
 
 #: A message unseen for this long is treated as missing.

@@ -585,6 +585,21 @@ def test_service_restart_only_happens_under_systemd(monkeypatch):
     assert exits == [1]
 
 
+def test_the_service_does_not_restart_while_a_land_is_being_sent(monkeypatch):
+    exits = []
+    monkeypatch.setattr(_svc.os, "_exit", exits.append)
+    monkeypatch.setenv("INVOCATION_ID", "abc")
+    order = _svc.UrgentOrder("LAND", time.monotonic(), None)
+    monkeypatch.setattr(_svc.worker, "_urgent", order)
+    waiting = threading.Thread(target=_svc._restart_service, daemon=True)
+    waiting.start()
+    time.sleep(0.4)
+    assert exits == []
+    order.state = "confirmed"
+    waiting.join(5)
+    assert exits == [1]
+
+
 def test_a_missing_camera_does_not_stop_the_service_starting(tmp_path, monkeypatch):
     monkeypatch.setattr(_svc, "PHOTO_ROOT", tmp_path)
     attempts = []

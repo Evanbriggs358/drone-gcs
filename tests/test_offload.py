@@ -26,9 +26,13 @@ class StubClient(CompanionClient):
         self.requests: list[tuple[str, int]] = []
         self.retry_wait_s = 0
 
+    def log(self) -> bytes:
+        """The Pi's photo log, listing every photo."""
+        return b"".join(b'{"file": "%s"}\n' % name.encode() for name in self.contents)
+
     def _get_json(self, path):
         name, _, query = path.rsplit("/check", 1)[0].rsplit("/", 1)[-1], *path.partition("?first=")[1:]
-        data = {"manifest": b"{}\n", **self.contents}.get(name)
+        data = {"manifest": self.log(), **self.contents}.get(name)
         if data is None:
             error = CompanionError("not found")
             error.status = 404
@@ -48,8 +52,8 @@ class StubClient(CompanionClient):
 
         name = path.rsplit("/", 1)[-1]
         if name == "manifest":
-            target.write_bytes(b"{}\n")
-            return 3
+            target.write_bytes(self.log())
+            return len(self.log())
         data = self.contents.get(name)
         if data is None:
             raise CompanionError("not found")
@@ -116,7 +120,7 @@ class TestSkipAndResume:
         """Even one of exactly the right size."""
         images = tmp_path / "flight" / "images"
         images.mkdir(parents=True)
-        (images.parent / "captures.jsonl").write_bytes(b"{}\n")  # so it is the same flight
+        (images.parent / "captures.jsonl").write_bytes(StubClient(PHOTOS).log())  # so it is the same flight
         (images / "IMG_0001.jpg").write_bytes(local)
 
         client = StubClient(dict(PHOTOS))

@@ -20,6 +20,8 @@ html, body {
   color: var(--text);
   font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
 }
+body { display: flex; flex-direction: column; overflow: hidden; }
+header { flex: none; }
 
 header {
   display: flex;
@@ -50,6 +52,9 @@ header h1 { margin: 0; font-size: 16px; letter-spacing: .3px; }
 .sim-banner b { color: #fff; letter-spacing: .04em; }
 .sim-banner span { font-weight: 400; }
 
+/* Always in view: only the area below them scrolls. */
+#banners { flex: none; }
+
 /* Photos are being missed right now. */
 .camera-banner {
   background: #8e1519;
@@ -79,7 +84,7 @@ nav#pages { display: flex; gap: 4px; margin-left: 22px; }
   border-color: var(--line);
 }
 
-.page { display: none; height: calc(100% - 53px); }
+.page { display: none; flex: 1; min-height: 0; }
 .page.active { display: grid; }
 
 #page-plan { grid-template-columns: 320px 1fr; }

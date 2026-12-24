@@ -23,8 +23,9 @@ def flight(root, name, number, photos=3, seed=b"", closed=True):
     for n in range(1, photos + 1):
         body = seed + bytes([n]) + os.urandom(300_000)
         (folder / "images" / f"IMG_{n:04d}.jpg").write_bytes(body)
-    log = b"".join(b'{"seq": %d, "id": "%s"}\n' % (n, os.urandom(8).hex().encode())
-                   for n in range(4000))
+    log = b"".join(b'{"file": "IMG_%04d.jpg"}\n' % n for n in range(1, photos + 1))
+    log += b"".join(b'{"seq": %d, "id": "%s"}\n' % (n, os.urandom(8).hex().encode())
+                    for n in range(4000))
     (folder / "captures.jsonl").write_bytes(log)
     (folder / "plan.json").write_bytes(b'{"altitude_m": 40}')
     return folder
@@ -145,6 +146,91 @@ def test_another_flight_with_the_same_name_is_kept_apart(pi, tmp_path):
     assert contents(laptop / first.name) == kept
     assert contents(result.destination) == contents(second)
     assert pi.download_session(first.name, laptop).skipped == 3  # found again next time
+
+
+# -- a flight that is not all there --------------------------------------------
+
+
+def split(root, parts, flight_name="one"):
+    for part in parts:
+        name = flight_name if part == 1 else f"{flight_name}-part{part}"
+        folder = flight(root, name, part)
+        SessionInfo(number=part, flight=flight_name, part=part, armed=True, closed=True).save(folder)
+
+
+def run_tool(pi, tmp_path, name="one"):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    result = subprocess.run(
+        [sys.executable, "tools/offload.py", name, "--url", pi.base_url,
+         "--output", str(tmp_path / "laptop")],
+        cwd=Path(__file__).resolve().parent.parent, capture_output=True, timeout=60)
+    return result.returncode, (result.stdout + result.stderr).decode("utf-8", "replace")
+
+
+def test_the_tool_fetches_every_part(pi, tmp_path):
+    split(pi.root, [1, 2])
+    code, said = run_tool(pi, tmp_path)
+    assert code == 0 and "FAILED" not in said, said
+    assert {p.name for p in (tmp_path / "laptop").iterdir()} == {"one", "one-part2"}
+
+
+def test_the_tool_fails_if_a_part_is_missing(pi, tmp_path):
+    split(pi.root, [1, 3])
+    code, said = run_tool(pi, tmp_path)
+    assert code == 1 and "part 2 of this flight is not on the Pi" in said
+    assert "Do not clear" in said
+
+
+@pytest.mark.parametrize("photos", [0, 3])
+def test_the_tool_fails_if_the_log_is_missing(pi, tmp_path, photos):
+    (flight(pi.root, "one", 1, photos=photos) / "captures.jsonl").unlink()
+    code, said = run_tool(pi, tmp_path)
+    assert code == 1 and "log" in said and "FAILED" in said
+
+
+def test_photos_the_log_lists_but_the_pi_lost_are_reported(pi, tmp_path):
+    folder = flight(pi.root, "one", 1)
+    (folder / "captures.jsonl").write_text(
+        "".join('{"file": "IMG_%04d.jpg"}\n' % n for n in range(1, 6)) + '{"file": null}\n{"fi')
+    result = pi.download_flight("one", tmp_path / "laptop")
+    assert not result.complete and "2 photos in the log are not on the Pi" in result.summary()
+
+
+@pytest.mark.parametrize("log", ["", '{"file": "IMG_0001.jpg"}\n'], ids=["empty", "cut short"])
+def test_a_log_that_was_cut_short_is_reported(pi, tmp_path, log):
+    (flight(pi.root, "one", 1) / "captures.jsonl").write_text(log)
+    code, said = run_tool(pi, tmp_path)
+    assert code == 1 and "log is cut short" in said
+
+
+def test_a_flight_whose_end_was_never_recorded_is_reported(pi, tmp_path):
+    flight(pi.root, "one", 1, closed=False)
+    code, said = run_tool(pi, tmp_path)
+    assert code == 1 and "cut off" in said
+
+
+def test_photos_the_camera_missed_are_counted(pi, tmp_path):
+    folder = flight(pi.root, "one", 1)
+    with (folder / "captures.jsonl").open("a") as log:
+        log.write('{"file": null}\n' * 50)
+    result = pi.download_flight("one", tmp_path / "laptop")
+    assert result.complete and "missed 50 photos" in result.summary()
+
+
+def test_a_newer_recording_with_nothing_in_it_is_mentioned(pi, tmp_path):
+    flight(pi.root, "one", 1)
+    (flight(pi.root, "two", 2, photos=0) / "captures.jsonl").unlink()
+    assert "newest recording, two, has no photos" in pi.download_flight("", tmp_path).summary()
+    assert "newest" not in pi.download_flight("one", tmp_path).summary()
+
+
+def test_an_unknown_flight_fails(pi, tmp_path):
+    flight(pi.root, "one", 1)
+    code, said = run_tool(pi, tmp_path, "two")
+    assert code != 0 and "no flight called" in said
 
 
 def test_a_flight_still_being_recorded_is_refused(pi):

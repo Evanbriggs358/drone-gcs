@@ -50,7 +50,8 @@ def test_a_simulated_camera_does_not_make_a_real_aircraft_simulated():
 REQUEST = {"polygon": [[1, 2], [3, 4], [5, 6]], "altitude_m": 60, "ground_speed_ms": 7,
            "front_overlap": 0.8, "auto_heading": True, "heading_deg": 0, "keep_inside": True}
 PLAN = {"waypoints": [[1, 2], [3, 4]], "stats": {"photo_spacing_m": 9.3}, "request": REQUEST,
-        "fence": {"vertices": [[0, 0], [9, 0], [9, 9]], "max_altitude_m": 90}}
+        "fence": {"vertices": [[0, 0], [9, 0], [9, 9]], "max_altitude_m": 90,
+                  "encloses_flight": True}}
 
 
 def test_the_mission_is_exactly_what_the_plan_was_made_from():
@@ -135,3 +136,103 @@ def test_the_fence_on_the_aircraft_is_the_one_on_the_map(monkeypatch, keep_insid
     service._upload_fence(service.MissionRequest(**mission))
     assert [list(v) for v in written[0].vertices] == drawn["vertices"]
     assert written[0].max_altitude_m == drawn["max_altitude_m"] == 70
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"fence": {**PLAN["fence"], "encloses_flight": False}}, "does not fit"),
+    ({"waypoints": []}, "too small"),
+])
+def test_a_plan_that_does_not_fit_cannot_be_uploaded(change, why):
+    plan = {**PLAN, **change}
+    script = f"{RULES.read_text(encoding='utf-8')}\nconst p = {json.dumps(plan)};" \
+             "console.log(Rules.uploadProblem(p, p.request, p))"
+    out = subprocess.run([NODE, "-"], input=script, capture_output=True, text=True, check=True)
+    assert why in out.stdout
+
+
+def test_the_page_plans_exactly_like_the_tested_planner():
+    """Same lines, same verdict, and a fence that is the drawing itself."""
+    from gcs.planning import PI_CAMERA_MODULE_3, Pattern, SurveyParams, plan_survey
+    from gcs.planning.geo import haversine_m
+
+    shapes = [
+        [[47.6075, -122.3335], [47.6078, -122.3318], [47.6062, -122.3320], [47.6064, -122.3337]],
+        [[47.6062, -122.3335], [47.6062, -122.3310], [47.6070, -122.3310], [47.6070, -122.3322],
+         [47.6080, -122.3322], [47.6080, -122.3335]],
+        [[47.6062, -122.3335], [47.6063, -122.3318], [47.6074, -122.3330]],
+        [[47.60620, -122.33350], [47.60620, -122.33340], [47.60626, -122.33340]],
+    ]
+    requests = [
+        {"polygon": shape, "altitude_m": 40, "front_overlap": 0.7, "side_overlap": 0.6,
+         "auto_heading": auto, "heading_deg": 20, "pattern": pattern, "ground_speed_ms": 5,
+         "keep_inside": keep, "all_up_weight_kg": 1.6, "wind_speed_ms": 0}
+        for shape in shapes for auto in (True, False) for keep in (True, False)
+        for pattern in ("nadir", "crosshatch")
+    ]
+    planner = RULES.with_name("planner.js").read_text(encoding="utf-8")
+    script = f"{planner}\nconsole.log(JSON.stringify({json.dumps(requests)}.map(Planner.planSurvey)))"
+    out = subprocess.run([NODE, "-"], input=script, capture_output=True, text=True,
+                         encoding="utf-8", check=True)
+    for request, page in zip(requests, json.loads(out.stdout), strict=True):
+        plan = plan_survey(request["polygon"], PI_CAMERA_MODULE_3, SurveyParams(
+            altitude_m=40, front_overlap=0.7, side_overlap=0.6, ground_speed_ms=5, heading_deg=20,
+            auto_heading=request["auto_heading"], keep_inside=request["keep_inside"],
+            pattern=Pattern(request["pattern"])))
+        assert len(page["waypoints"]) == len(plan.waypoints)
+        assert all(haversine_m((w.lat, w.lon), p) < 0.05
+                   for w, p in zip(plan.waypoints, page["waypoints"]))
+        assert page["fence"]["encloses_flight"] is plan.clear_of_edge
+        assert page["fence"]["vertices"] == request["polygon"]
+
+
+# -- the throttle, and old pre-flight results ----------------------------------
+
+
+@pytest.mark.parametrize("change, words", [
+    ({}, "if you press Pause the drone will sink"),
+    ({"throttle": "high"}, "will climb"),
+    ({"mode": "LOITER"}, "the drone will sink"),
+    ({"throttle": "unknown"}, "Cannot tell"),
+    ({"throttle": None}, "Cannot tell"),
+    ({"throttle": "centred"}, None),
+    ({"armed": False}, None),
+    ({"airborne": False}, None),  # the stick has to be down to launch
+    ({"mode": "RTL"}, "if you press Pause the drone will sink"),
+    ({"mode": "RTL", "throttle": "unknown"}, "Cannot tell"),
+    ({"mode": "LAND"}, None),
+    ({"mode": "STABILIZE"}, None),
+], ids=str)
+def test_the_throttle_warning(change, words):
+    said = call("throttleWarning", {
+        "armed": True, "airborne": True, "mode": "AUTO", "throttle": "low", **change})
+    assert said is None if words is None else words in said
+
+
+@pytest.mark.parametrize("age_s, silent_s, armed, words", [
+    (5, 1, False, None), (119, 1, False, None), (121, 1, False, "2 minutes"),
+    (30, 13, False, "not been heard"), (5, 60, False, None), (5, 1, True, "armed"),
+])
+def test_an_old_ready_to_arm_is_taken_away(age_s, silent_s, armed, words):
+    now = 1_000_000
+    said = call("readinessExpired", now - age_s * 1000, now, now - silent_s * 1000, armed)
+    assert said is None if words is None else words in said
+
+
+@pytest.mark.parametrize("status, reply, done", [
+    (200, {"confirmed": True}, True), (200, {"confirmed": False, "sending": True}, False),
+    (200, {"confirmed": False, "sending": False}, True), (409, {}, True),
+    (502, {}, False), (503, {}, False), (None, {}, False),
+])
+def test_the_page_keeps_a_land_going_until_it_is_settled(status, reply, done):
+    assert call("urgentFinished", status, reply) is done
+
+
+@pytest.mark.parametrize("state, shown, words", [
+    ("sending", False, "still sending"), ("sending", True, "still sending"),
+    ("confirmed", True, "confirmed by the drone"), ("stopped", True, "STOPPED: why"),
+    ("confirmed", False, None), ("stopped", False, None),  # old news on a fresh page
+])
+def test_a_reloaded_page_still_shows_a_land_in_progress(state, shown, words):
+    said = call("urgentElsewhere", {"label": "Land", "state": state, "detail": "why"}, shown)
+    assert said is None if words is None else words in said["text"]
+    assert call("urgentElsewhere", None, shown) is None

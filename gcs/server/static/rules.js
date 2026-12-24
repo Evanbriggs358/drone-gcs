@@ -55,7 +55,9 @@ var Rules = (function () {
     if (JSON.stringify(comparable(plan.request)) !== JSON.stringify(comparable(settings))) {
       return "The settings have changed since this plan was made.";
     }
+    if (!plan.waypoints.length) return "This area is too small to survey at this speed.";
     if (!plan.fence) return "No geofence could be drawn around this plan.";
+    if (!plan.fence.encloses_flight) return "The flight does not fit safely inside the fence.";
     if (plan !== checked) {
       return "This plan has not been checked yet. Run the pre-flight checks.";
     }
@@ -67,6 +69,54 @@ var Rules = (function () {
     // With auto-align on, planning moves this slider itself.
     if (copy.auto_heading) delete copy.heading_deg;
     return copy;
+  }
+
+  /* Pause holds height only if the throttle stick is centred: the drone climbs or sinks
+   * with the stick in LOITER, however it got there. Null when there is nothing to say. */
+  function throttleWarning(vehicle) {
+    if (!vehicle.armed || !vehicle.airborne || vehicle.throttle === "centred") return null;
+    var moving = vehicle.throttle === "low" ? "sink" : "climb";
+    if (vehicle.throttle !== "low" && vehicle.throttle !== "high") {
+      if (["AUTO", "LOITER", "RTL"].indexOf(vehicle.mode) < 0) return null;
+      return "Cannot tell where the throttle stick is. Centre it, or Pause may not hold height.";
+    }
+    if (vehicle.mode === "LOITER") {
+      return "THROTTLE NOT CENTRED: the drone will " + moving + ". Centre the stick to hold height.";
+    }
+    if (vehicle.mode === "AUTO" || vehicle.mode === "RTL") {
+      return "THROTTLE NOT CENTRED: if you press Pause the drone will " + moving +
+        ". Centre the stick now.";
+    }
+    return null;
+  }
+
+  /* Why a pre-flight result can no longer be trusted, or null. */
+  function readinessExpired(checkedAt, now, lastHeard, armed) {
+    if (armed) return "The drone has been armed since these checks.";
+    if (now - Math.max(lastHeard, checkedAt) > 12000) return "The drone has not been heard from since.";
+    if (now - checkedAt > 120000) return "These checks are more than 2 minutes old.";
+    return null;
+  }
+
+  /* Land and Return are asked about again until this says they are finished. `status` is
+   * null if the server could not be reached at all. */
+  function urgentFinished(status, reply) {
+    if (status === 200) return reply.confirmed === true || reply.sending !== true;
+    return status === 409 || status === 400 || status === 422;
+  }
+
+  /* What to say about a Land or Return this page did not press itself, or was reloaded
+   * during. `shown` is the last thing said about it, so each is said only once. */
+  function urgentElsewhere(order, shown) {
+    if (!order || (order.state !== "sending" && !shown)) return null;
+    if (order.state === "sending") {
+      return { tone: "bad", text: order.label + " NOT CONFIRMED yet" +
+        (order.detail ? ": " + order.detail : "") + ". The Pi is still sending it." };
+    }
+    if (order.state === "confirmed") {
+      return { tone: "good", text: order.label + " confirmed by the drone." };
+    }
+    return { tone: "bad", text: order.label + " STOPPED: " + order.detail + "." };
   }
 
   /* What to say about a flight button. Success only if the aircraft reported it. */
@@ -87,5 +137,9 @@ var Rules = (function () {
     missionFrom: missionFrom,
     uploadProblem: uploadProblem,
     modeMessage: modeMessage,
+    throttleWarning: throttleWarning,
+    readinessExpired: readinessExpired,
+    urgentFinished: urgentFinished,
+    urgentElsewhere: urgentElsewhere,
   };
 })();

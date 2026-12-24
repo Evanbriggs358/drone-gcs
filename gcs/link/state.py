@@ -129,6 +129,11 @@ class VehicleState:
     mission_current_seq: int | None = None
     mission_total: int | None = None
 
+    # -- transmitter ----------------------------------------------------------
+    #: Raw throttle stick reading, and when it arrived.
+    throttle_pwm: int | None = None
+    throttle_s: float | None = None
+
     # -- health flags from SYS_STATUS -----------------------------------------
     #: Bitmask of sensors present, enabled, and healthy. Used to check pre-arm.
     sensors_present: int = 0
@@ -181,6 +186,10 @@ class VehicleState:
         return (time.monotonic() if now is None else now) - self.last_heartbeat_s
 
 
+#: What it takes to tell where the throttle stick is.
+THROTTLE_SETTINGS = ("RC3_MIN", "RC3_MAX", "RC3_DZ", "THR_DZ", "RC3_REVERSED")
+
+
 def not_airborne_because(state: VehicleState, now: float | None = None) -> str | None:
     """Why the aircraft cannot be taken to be flying, or None if it clearly is.
 
@@ -206,6 +215,25 @@ def not_airborne_because(state: VehicleState, now: float | None = None) -> str |
     return None
 
 
+def throttle_position(
+    state: VehicleState, settings: dict[str, float], now: float | None = None
+) -> str:
+    """"centred", "low", "high" or "unknown", the way ArduCopter works it out.
+
+    In LOITER anything but "centred" makes the aircraft climb or sink.
+    """
+    now = time.monotonic() if now is None else now
+    if state.throttle_pwm is None or state.throttle_s is None or now - state.throttle_s > FRESH_S:
+        return "unknown"
+    if any(settings.get(name) is None for name in THROTTLE_SETTINGS):
+        return "unknown"
+    low, high, dead, deadzone, reverse = (settings[name] for name in THROTTLE_SETTINGS)
+    off = state.throttle_pwm - (low + high) / 2
+    if abs(off) <= deadzone / 1000 * (high - low - dead):
+        return "centred"
+    return "low" if (off < 0) != bool(reverse) else "high"
+
+
 def apply_message(state: VehicleState, msg) -> VehicleState:
     """Fold one MAVLink message into ``state``, mutating and returning it.
 
@@ -222,9 +250,10 @@ def apply_message(state: VehicleState, msg) -> VehicleState:
         if msg.type in _NON_VEHICLE_TYPES:
             return state
         state.connected = True
-        state.last_heartbeat_s = time.monotonic()
         state.armed = bool(msg.base_mode & _ARMED_FLAG)
         state.mode = COPTER_MODES.get(msg.custom_mode, f"MODE_{msg.custom_mode}")
+        # Last: another thread that sees this time must also see what came with it.
+        state.last_heartbeat_s = time.monotonic()
 
     elif kind == "GLOBAL_POSITION_INT":
         state.lat = msg.lat / 1e7
@@ -238,6 +267,11 @@ def apply_message(state: VehicleState, msg) -> VehicleState:
     elif kind == "EXTENDED_SYS_STATE":
         state.landed_state = msg.landed_state
         state.landed_state_s = time.monotonic()
+
+    elif kind == "RC_CHANNELS":
+        # 0 and 65535 both mean there is no such channel.
+        state.throttle_pwm = msg.chan3_raw if 0 < msg.chan3_raw < 65535 else None
+        state.throttle_s = time.monotonic()
 
     elif kind == "GPS_RAW_INT":
         state.gps_fix = GpsFix(msg.fix_type) if msg.fix_type in _FIX_VALUES else GpsFix.NO_GPS

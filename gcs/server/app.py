@@ -34,7 +34,7 @@ from ..planning import (
     SurveyParams,
     plan_survey,
 )
-from ..link.fence import build_fence, build_fence_around_waypoints, contains
+from ..link.fence import build_fence, contains
 from ..offload import CompanionClient, CompanionError
 from ..processing.odm import docker_problem, find_products, run_reconstruction, stream_reconstruction, Progress, ReconstructionError
 
@@ -214,7 +214,7 @@ class PlanRequest(BaseModel):
     auto_heading: bool = False
     pattern: str = "nadir"
     camera: str | None = None
-    #: Hold the entire flight inside the drawn boundary, turn overshoot included.
+    #: Keep the entire flight 5 m inside the drawn boundary, turn overshoot included.
     #: On by default: a drawn boundary usually means real obstacles.
     keep_inside: bool = True
 
@@ -302,13 +302,8 @@ def make_plan(request: PlanRequest) -> dict:
     # visible while planning rather than a surprise after upload.
     ceiling = request.altitude_m + 30.0
     try:
-        if request.keep_inside:
-            # The drawn boundary itself, concavities intact.
-            fence = build_fence([tuple(p) for p in request.polygon], ceiling)
-        else:
-            fence = build_fence_around_waypoints(
-                [(w.lat, w.lon) for w in plan.waypoints], max_altitude_m=ceiling
-            )
+        # The drawn boundary itself, concavities intact.
+        fence = build_fence([tuple(p) for p in request.polygon], ceiling)
 
         outside = [
             w for w in plan.waypoints if not contains(fence, (w.lat, w.lon))
@@ -317,7 +312,7 @@ def make_plan(request: PlanRequest) -> dict:
             "vertices": [[lat, lon] for lat, lon in fence.vertices],
             "margin_m": fence.margin_m,
             "max_altitude_m": fence.max_altitude_m,
-            "encloses_flight": not outside,
+            "encloses_flight": plan.clear_of_edge and not outside,
             "waypoints_outside": len(outside),
         }
     except ValueError:
@@ -461,22 +456,19 @@ def start_offload(request: OffloadRequest) -> dict:
                     _offload_status["downloaded"] += 1
                 _offload_status["bytes"] += transfer.transferred_bytes
 
-            # A flight split by a restart is several folders; fetch all of them.
-            parts = client.find_flight(request.session)
-            _offload_status["parts"] = parts
-            _offload_status["session"] = parts[0]
-            results = [
-                client.download_session(part, DATA_ROOT, on_progress=on_progress)
-                for part in parts
-            ]
-            _offload_status["complete"] = all(r.complete for r in results)
+            def on_parts(parts):
+                _offload_status["parts"] = parts
+                _offload_status["session"] = parts[0]
+
+            # A flight split by a restart is several folders; this fetches them all.
+            flight = client.download_flight(
+                request.session, DATA_ROOT, on_progress=on_progress, on_parts=on_parts)
+            results = flight.results
+            _offload_status["complete"] = flight.complete
             _offload_status["downloaded"] = sum(r.downloaded for r in results)
             _offload_status["skipped"] = sum(r.skipped for r in results)
             _offload_status["failed"] = sum(len(r.failed) for r in results)
-            summary = f"{parts[0]}: " + "; ".join(r.summary() for r in results)
-            if len(parts) > 1:
-                summary = f"One flight in {len(parts)} folders ({', '.join(parts)}): {summary}"
-            _offload_status["summary"] = summary
+            _offload_status["summary"] = flight.summary()
         except Exception as e:
             _offload_status["error"] = str(e)
         finally:
@@ -828,6 +820,10 @@ def companion_mission(request: MissionUpload) -> dict:
 
 class ModeChange(BaseModel):
     mode: str
+    #: For Land and Return, which the page keeps asking about: names this press, and
+    #: says how long ago it was.
+    press: str | None = Field(default=None, max_length=64)
+    ago_s: float = Field(default=0.0, ge=0)
 
 
 @app.post("/api/companion/mode")
@@ -837,9 +833,11 @@ def companion_mode(request: ModeChange) -> dict:
     if client is None and _manager.url:
         client = CompanionClient(_manager.url)  # do not wait for the next reconnect
     try:
-        return (client or _require_companion()).set_mode(request.mode)
+        return (client or _require_companion()).set_mode(
+            request.mode, request.press, request.ago_s)
     except CompanionError as error:
-        raise HTTPException(502, str(error))
+        # 409 means the Pi has decided against it. Anything else is worth trying again.
+        raise HTTPException(409 if error.status == 409 else 502, str(error))
 
 
 @app.get("/api/telemetry/recordings")

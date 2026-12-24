@@ -1,4 +1,6 @@
-"""Pull a flight's imagery off the companion computer.
+"""Pull a whole flight off the companion computer: photos, photo log and plan.
+
+Fails, with a non-zero exit code, unless every folder of the flight arrived whole.
 
     python tools/offload.py --list
     python tools/offload.py <session-name>
@@ -58,10 +60,6 @@ def main() -> None:
             print("\nPass a flight name to download it.")
         return
 
-    known = {s["name"] for s in sessions}
-    if args.session not in known:
-        raise SystemExit(f"No flight named {args.session!r}. Use --list to see them.")
-
     print(f"Downloading {args.session} to {args.output}\n")
 
     def progress(index: int, total: int, transfer: PhotoTransfer) -> None:
@@ -77,20 +75,28 @@ def main() -> None:
         if transfer.error:
             print()
 
-    result = client.download_session(args.session, args.output, on_progress=progress)
+    try:
+        flight = client.download_flight(args.session, args.output, on_progress=progress)
+    except CompanionError as error:
+        raise SystemExit(f"\nFAILED: {error}")
 
-    print(f"\n\n{result.summary()}")
-    print(f"  {result.destination}")
+    print(f"\n\n{flight.summary()}")
+    for result in flight.results:
+        print(f"  {result.destination}")
 
-    if result.failed:
-        print("\nFailed transfers:")
-        for transfer in result.failed:
-            print(f"  {transfer.name}: {transfer.error}")
-        print("\nRe-run to retry — completed files are skipped.")
+    if not flight.complete:
+        print("\nFAILED: this flight did not arrive whole. Do not clear the Pi's card.")
+        for result in flight.results:
+            for problem in filter(None, (result.log_error, result.plan_error)):
+                print(f"  {result.session}: {problem}")
+            for transfer in result.failed:
+                print(f"  {transfer.name}: {transfer.error}")
+        print("\nRe-run to retry. Completed files are skipped.")
         sys.exit(1)
 
     print("\nNext: validate the imagery before processing")
-    print(f"  python tools/inspect_photos.py {result.destination}\\images")
+    for result in flight.results:
+        print(f"  python tools/inspect_photos.py {result.destination}\\images")
 
 
 if __name__ == "__main__":

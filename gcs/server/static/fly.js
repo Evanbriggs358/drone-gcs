@@ -42,6 +42,7 @@
   el("btn-connect").addEventListener("click", async () => {
     const url = el("in-companion").value.trim();
     setLink("Connecting…", "muted");
+    clearReadiness("The connection was made again.");
     try {
       const response = await fetch("api/companion/connect", {
         method: "POST",
@@ -87,6 +88,9 @@
     el("telemetry").classList.add("skeleton");
     renderSkeleton();
     el("preflight").innerHTML = "";
+    fly.readyAt = null;
+    latestCheck++;
+    showThrottle(null);
     fly.checkedPlan = null;
     updateUpload();
     el("diag-link").innerHTML = '<span class="muted">No data yet</span>';
@@ -94,7 +98,13 @@
     el("flight-controls").classList.add("hidden");
     stopPreview();
     el("camera-preview-container").classList.add("hidden");
-    showMode(null);
+    if (urgent) {
+      showMode({ tone: "bad", text: `Disconnected while ${urgent.label} was NOT CONFIRMED. ` +
+        "Use your RC transmitter." });
+      urgent = null;
+    } else {
+      showMode(null);
+    }
     fly.seenMessages = 0;
     clearAircraft();
   });
@@ -127,6 +137,13 @@
     if (down && !fly.cameraDown) toast("Camera not responding", "bad");
     if (!down && fly.cameraDown) toast("Camera working again", "good");
     fly.cameraDown = down;
+  }
+
+  function showThrottle(vehicle) {
+    const warning = vehicle && Rules.throttleWarning(vehicle);
+    const node = el("throttle-warning");
+    node.textContent = warning || "";
+    node.classList.toggle("hidden", !warning);
   }
 
   // What to show for photos, counting every folder of a flight split by a restart.
@@ -173,6 +190,11 @@
     setAircraftBanner(data);
     showTelemetry(data);
     showCamera(data.camera);
+    showThrottle(data.vehicle);
+    showUrgentElsewhere(data.urgent);
+    fly.armed = data.vehicle.armed;
+    if (data.link && data.link.connected) fly.lastHeard = Date.now();  // from the drone itself
+    if (fly.armed) checkReadiness();
     updateDiagnostics(data);
     updateAircraft(data.vehicle);
     updateFlightControls(data.vehicle.mode);
@@ -336,8 +358,68 @@
   // -- flight controls ----------------------------------------------------
 
   let latestMode = 0;
+  let urgent = null;  // the Land or Return still being sent, if any
+
+  // Land and Return: kept up until the drone confirms, across WiFi dropouts. The Pi does
+  // the same on its side, so one that has reached it no longer needs this page.
+  async function sendUrgent(mode, label) {
+    if (urgent && urgent.mode === mode) return;
+    const order = urgent = { mode, label, id: String(Math.random()).slice(2), since: performance.now() };
+    ++latestMode;  // a Pause or Resume still waiting has been overtaken
+    let result = null;
+    showMode({ tone: "warn", text: `${label} sent. Waiting for the drone…` });
+    while (urgent === order) {
+      let status = null, reply = {};
+      try {
+        const response = await fetch("api/companion/mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode, press: order.id, ago_s: (performance.now() - order.since) / 1000 }),
+        });
+        reply = await response.json();
+        status = response.status;
+      } catch { /* the server could not be reached: keep trying */ }
+      if (urgent !== order) return;  // the other one was pressed instead
+      const why = reply.detail || "no answer";
+      if (Rules.urgentFinished(status, reply)) {
+        result = status === 200 ? Rules.modeMessage(label, reply)
+          : { tone: "bad", text: `${label} FAILED: ${why}` };
+        break;
+      }
+      const seconds = Math.round((performance.now() - order.since) / 1000);
+      showMode({
+        tone: "bad",
+        text: `${label} NOT CONFIRMED after ${seconds} s: ${why}. Still trying.`,
+      });
+      await new Promise((done) => setTimeout(done, 500));
+    }
+    if (urgent !== order) return;
+    urgent = null;
+    showMode(result);
+    toast(result.text, result.tone);
+  }
+
+  // A Land or Return the Pi is still sending, which this page did not start.
+  let elsewhere = false;
+
+  function showUrgentElsewhere(order) {
+    if (urgent) { elsewhere = false; return; }
+    const say = Rules.urgentElsewhere(order, elsewhere);
+    if (!say) return;
+    elsewhere = order.state === "sending";
+    showMode(say);
+  }
+
+  // Until it reaches the Pi, only this page knows about it.
+  window.addEventListener("beforeunload", (event) => {
+    if (urgent) event.preventDefault();
+  });
 
   async function sendMode(mode, label) {
+    if (urgent) {
+      toast(`${label} not sent: ${urgent.label} is still being sent.`, "bad");
+      return;
+    }
     const thisOne = ++latestMode;
     let result;
     showMode({ tone: "warn", text: `${label} sent. Waiting for the drone…` });
@@ -367,8 +449,8 @@
 
   el("btn-fc-pause").addEventListener("click", () => sendMode("LOITER", "Pause"));
   el("btn-fc-resume").addEventListener("click", () => sendMode("AUTO", "Resume"));
-  el("btn-fc-rtl").addEventListener("click", () => sendMode("RTL", "Return"));
-  el("btn-fc-land").addEventListener("click", () => sendMode("LAND", "Land"));
+  el("btn-fc-rtl").addEventListener("click", () => sendUrgent("RTL", "Return"));
+  el("btn-fc-land").addEventListener("click", () => sendUrgent("LAND", "Land"));
 
   function updateFlightControls(mode) {
     var panel = el("flight-controls");
@@ -431,9 +513,31 @@
 
   let latestCheck = 0;
 
+  // "Ready to arm" describes one moment, so take it away once it may no longer be true.
+  function checkReadiness() {
+    if (!fly.readyAt) return;
+    const why = Rules.readinessExpired(fly.readyAt, Date.now(), fly.lastHeard || 0, fly.armed);
+    if (!why) return;
+    fly.readyAt = null;
+    el("preflight").innerHTML = '<p class="check warn"><b>Pre-flight result cleared</b>' +
+      `<span>${why} Run the checks again before you arm.</span></p>`;
+  }
+  setInterval(checkReadiness, 1000);
+
+  function clearReadiness(why) {
+    latestCheck++;  // also drops a check that is still running
+    fly.readyAt = null;
+    if (el("preflight").textContent.trim()) {
+      el("preflight").innerHTML = '<p class="check warn"><b>Pre-flight result cleared</b>' +
+        `<span>${why} Run the checks again before you arm.</span></p>`;
+    }
+  }
+
   async function runPreflight() {
     const thisCheck = ++latestCheck;
     fly.everChecked = true;
+    fly.readyAt = null;
+    const started = Date.now();
     const plan = window.planner.lastPlan;
     const photos = plan ? plan.stats.photo_count : 0;
     const panel = el("preflight");
@@ -470,6 +574,9 @@
         )
         .join("");
 
+    // Only "ready" goes out of date. What was wrong stays until it is checked again.
+    fly.readyAt = report.ready_to_arm ? started : null;
+
     // Upload is gated on the plan existing, not on the checklist passing: a
     // mission can legitimately be loaded before GPS has settled. Arming is what
     // the checklist actually guards, and that happens on the aircraft.
@@ -493,6 +600,7 @@
     latestCheck++;  // a check still running was about the old plan
     updateUpload();
     if (!fly.everChecked) return;
+    fly.readyAt = null;
     el("preflight").innerHTML = '<p class="check warn"><b>The plan has changed</b><span>' +
       "Look at the new plan on the map, then run the pre-flight checks again. " +
       "Upload is off until then.</span></p>";
@@ -514,6 +622,7 @@
     }
     const mission = Rules.missionFrom(plan);
     result.innerHTML = '<p class="muted">Uploading and verifying…</p>';
+    clearReadiness("The mission on the drone is being replaced.");
 
     try {
       const response = await fetch("api/companion/mission", {

@@ -260,10 +260,23 @@ def test_a_mode_change_does_not_wait_for_a_reconnect(monkeypatch):
     """One missed health check must not stop Land from being sent."""
     sent = []
     monkeypatch.setattr(_server_mod, "_manager", _make_manager(None, "http://pi:8001", True))
-    monkeypatch.setattr(CompanionClient, "set_mode", lambda self, mode: sent.append(
-        (self.base_url, mode)) or {"mode": mode, "confirmed": True})
-    assert client.post("/api/companion/mode", json={"mode": "LAND"}).json()["confirmed"]
-    assert sent == [("http://pi:8001", "LAND")]
+    monkeypatch.setattr(CompanionClient, "set_mode", lambda self, *order: sent.append(
+        (self.base_url, *order)) or {"mode": order[0], "confirmed": True})
+    body = {"mode": "LAND", "press": "abc", "ago_s": 4.5}
+    assert client.post("/api/companion/mode", json=body).json()["confirmed"]
+    assert sent == [("http://pi:8001", "LAND", "abc", 4.5)]
+
+
+@pytest.mark.parametrize("from_pi, to_page", [(409, 409), (412, 502), (502, 502), (None, 502)])
+def test_only_a_decision_by_the_pi_ends_a_land(monkeypatch, from_pi, to_page):
+    def refuse(self, *_):
+        error = CompanionError("no")
+        error.status = from_pi
+        raise error
+
+    monkeypatch.setattr(_server_mod, "_manager", _make_manager(FakeClient(), "http://pi:8001"))
+    monkeypatch.setattr(FakeClient, "set_mode", refuse)
+    assert client.post("/api/companion/mode", json={"mode": "LAND"}).status_code == to_page
 
 
 def test_a_mode_change_needs_a_companion():

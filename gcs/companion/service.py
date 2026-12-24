@@ -35,7 +35,14 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from ..link.param_error import DOES_NOT_EXIST, parse_param_error
-from ..link.state import FRESH_S, VehicleState, apply_message, not_airborne_because
+from ..link.state import (
+    FRESH_S,
+    THROTTLE_SETTINGS,
+    VehicleState,
+    apply_message,
+    not_airborne_because,
+    throttle_position,
+)
 from ..link.streams import AUTOPILOT, TelemetryRequester
 from .camera import Camera, open_camera
 from .camera_guard import CameraBusy, GuardedCamera
@@ -97,6 +104,15 @@ MODE_RESEND_S = 1.0
 #: one back, and by then the pilot may have pressed another or taken over.
 MODE_LATE_S = 3.0
 
+#: Land and Return are repeated until the aircraft reports them, and nothing on the page
+#: but each other can replace them. They have commands of their own, so an answer to
+#: Pause or Resume can never be taken for theirs.
+URGENT = {"LAND": 21, "RTL": 20}  # MAV_CMD_NAV_LAND, MAV_CMD_NAV_RETURN_TO_LAUNCH
+_BUTTON = {"LAND": "Land", "RTL": "Return"}
+
+#: How often to ask for the settings that say where the throttle stick is.
+ASK_THROTTLE_EVERY_S = 3.0
+
 #: Names this run of the service, because its clock starts again with each one.
 CLOCK_ID = uuid.uuid4().hex
 
@@ -110,6 +126,22 @@ PREVIEW_QUIET_S = 10.0
 
 #: Reconnect if the aircraft says nothing for this long. Heartbeats come at 1 Hz.
 SILENT_LINK_S = 10.0
+
+
+@dataclass
+class UrgentOrder:
+    """A Land or Return, kept up until the aircraft reports it or the pilot takes over."""
+
+    name: str
+    pressed_s: float
+    #: Which press this was, so the ground station can safely ask about it again.
+    press: str | None
+    sent_s: float | None = None
+    last_sent_s: float | None = None
+    accepted_s: float | None = None
+    problem: str = ""
+    #: "sending", "confirmed" or "stopped".
+    state: str = "sending"
 
 
 def _from_autopilot(heartbeat) -> bool:
@@ -210,6 +242,18 @@ class CaptureWorker:
         #: The last answer, as (command number, accepted).
         self._mode_answer: tuple[int, bool] = (0, False)
         self._last_answer_msg = None
+        #: The newest Land or Return, whether or not it has finished.
+        self._urgent: UrgentOrder | None = None
+        #: Mode commands sent lately, and when the mode last changed without one of them.
+        self._modes_sent: list[tuple[float, str]] = []
+        self._pilot_changed_s = float("-inf")
+        self._mode_seen: str | None = None
+        self._heartbeat_seen_s = float("-inf")
+        #: When it was last heard to be disarmed. A Land pressed before that is over.
+        self._disarmed_s = float("-inf")
+        self._armed_seen = False
+        self._started_s = time.monotonic()
+        self._asked_throttle_s = float("-inf")
         self._last_trigger_s = float("-inf")
         self.terrain = SrtmTileCache()
         self.telemetry = TelemetryRequester()
@@ -422,13 +466,37 @@ class CaptureWorker:
         kind = msg.get_type()
         if kind in ("HEARTBEAT", "EXTENDED_SYS_STATE", "GLOBAL_POSITION_INT"):
             apply_message(self.vehicle, msg)
-        elif kind == "COMMAND_ACK" and msg.command == _DO_SET_MODE:
+            if kind == "HEARTBEAT":
+                now = time.monotonic()
+                before, self._mode_seen = self._mode_seen, self.vehicle.mode
+                if before not in (None, self._mode_seen):
+                    self._note_mode_change(now)
+                self._heartbeat_seen_s = now
+                if self._armed_seen and not self.vehicle.armed:
+                    self._disarmed_s = now
+                self._armed_seen = self.vehicle.armed
+        elif kind == "COMMAND_ACK" and msg.command in (_DO_SET_MODE, *URGENT.values()):
             if msg is self._last_answer_msg:
                 return  # the capture loop passes on what this has already seen
             self._last_answer_msg = msg
-            if self._mode_unanswered:
+            if msg.command != _DO_SET_MODE:
+                order = self._urgent
+                if order and order.sent_s and msg.command == URGENT[order.name]:
+                    if msg.result == 0:  # MAV_RESULT_ACCEPTED
+                        order.accepted_s = order.accepted_s or time.monotonic()
+                    else:
+                        order.problem = "the flight controller refused"
+            elif self._mode_unanswered:
                 _, command = self._mode_unanswered.pop(0)  # answered in the order sent
                 self._mode_answer = (command, msg.result == 0)  # MAV_RESULT_ACCEPTED
+
+    def _note_mode_change(self, now: float) -> None:
+        """Remember a mode change that no recent button here explains."""
+        # Heartbeats can go missing, so also anything sent since the last one.
+        since = min(now - MODE_CONFIRM_S, self._heartbeat_seen_s)
+        if not any(mode == self.vehicle.mode and when >= since
+                   for when, mode in list(self._modes_sent)):
+            self._pilot_changed_s = now
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -522,6 +590,31 @@ class CaptureWorker:
         self._says_real = False
         self._params.pop(SIMULATOR_PARAM, None)
         self._asked_if_simulator = float("-inf")
+        for name in THROTTLE_SETTINGS:
+            self._params.pop(name, None)
+
+    @property
+    def urgent(self) -> dict | None:
+        """The newest Land or Return, for a page that was not open when it was pressed."""
+        order = self._urgent
+        return order and {"mode": order.name, "label": _BUTTON[order.name],
+                          "state": order.state, "detail": order.problem}
+
+    @property
+    def throttle(self) -> str:
+        return throttle_position(self.vehicle, self._params)
+
+    def _ask_throttle_settings(self, link) -> None:
+        """Reads only, and only until each one has been answered."""
+        now = time.monotonic()
+        if now - self._asked_throttle_s < ASK_THROTTLE_EVERY_S:
+            return
+        self._asked_throttle_s = now
+        for name in THROTTLE_SETTINGS:
+            if name not in self._params:
+                link.mav.param_request_read_send(
+                    link.target_system, AUTOPILOT, name.encode(), -1
+                )
 
     def _ask_if_simulator(self, link) -> None:
         """Keep asking until there is an answer. Reads only."""
@@ -549,7 +642,104 @@ class CaptureWorker:
             self._says_real = True
         return True
 
-    def change_mode(self, name: str, pressed_s: float | None = None) -> dict:
+    def _press_urgent(self, name: str, pressed_s: float, press: str | None) -> dict:
+        """Start a Land or Return, or look in on one already going."""
+        with self._mode_lock:
+            order = self._urgent
+            known = order is not None and order.name == name and (
+                order.state == "sending" or (press is not None and order.press == press)
+            )
+            if not known:
+                if pressed_s < self._started_s:
+                    raise ModeRefused(
+                        f"{_BUTTON[name]} was not sent: the Pi's service has restarted since. "
+                        "Press it again if you still want it"
+                    )
+                if order is not None and pressed_s < order.pressed_s:
+                    raise ModeRefused(f"{_BUTTON[name]} was not sent: a newer button came first")
+                if self._disarmed_s > pressed_s:
+                    raise ModeRefused(
+                        f"{_BUTTON[name]} was not sent: the drone has landed and disarmed "
+                        "since you pressed it"
+                    )
+                if self._pilot_changed_s > pressed_s:
+                    raise ModeRefused(
+                        f"{_BUTTON[name]} was not sent: something else changed the mode to "
+                        f"{self.vehicle.mode} at about the same time or since. Press it again "
+                        "if you still want it"
+                    )
+                if order is not None and order.state == "sending":
+                    order.state, order.problem = "stopped", "another button was pressed after this one"
+                order = self._urgent = UrgentOrder(name, pressed_s, press)
+                self._mode_pressed_s = max(self._mode_pressed_s, pressed_s)
+                self._mode_commands += 1  # stops any Pause or Resume still being sent
+                threading.Thread(
+                    target=self._carry_out, args=(order,), name="urgent", daemon=True
+                ).start()
+        deadline = time.monotonic() + MODE_CONFIRM_S
+        while order.state == "sending" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return {
+            "mode": name, "confirmed": order.state == "confirmed",
+            "sending": order.state == "sending", "current": self.vehicle.mode,
+            "detail": order.problem or "the flight controller has not reported it yet",
+        }
+
+    def _carry_out(self, order: UrgentOrder) -> None:
+        """Repeat a Land or Return until it is reported. Only the pilot, another Land or
+        Return, or a disarmed aircraft ends it early."""
+        started = time.monotonic()
+
+        def finish(state: str, why: str = "") -> None:
+            order.state, order.problem = state, why
+
+        while not self._stop.is_set():
+            try:
+                with self._mode_lock:
+                    if order.state != "sending":
+                        return
+                    now, heard = time.monotonic(), self.vehicle.last_heartbeat_s
+                    fresh = heard is not None and now - heard < FRESH_S
+                    if order.sent_s is not None and heard is not None and heard > order.sent_s:
+                        if self.vehicle.mode == order.name:
+                            # A Pause pressed before now was pressed too early to know.
+                            self._mode_pressed_s = max(self._mode_pressed_s, now)
+                            return finish("confirmed")
+                        # What it accepted, it did. Any other mode now is the pilot's choice,
+                        # even if it is the one it was in before.
+                        if order.accepted_s is not None and heard > order.accepted_s:
+                            return finish("stopped", "it was accepted, then something else "
+                                                     "changed the mode")
+                    if self._pilot_changed_s > order.pressed_s:
+                        return finish("stopped", "something else changed the mode. Press it "
+                                                 "again if you still want it")
+                    if self._disarmed_s > order.pressed_s:
+                        return finish("stopped", "the drone has disarmed")
+                    if fresh and not self.vehicle.armed and now - started > MODE_CONFIRM_S:
+                        return finish("stopped", "the drone is not armed")
+                    link = self._link
+                    if link is None or not self.link_status.connected:
+                        order.problem = "no link to the flight controller"
+                    elif order.accepted_s is None and (
+                        order.last_sent_s is None or now - order.last_sent_s >= MODE_RESEND_S
+                    ):
+                        if order.problem.startswith("no link"):
+                            order.problem = ""
+                        order.last_sent_s = now
+                        order.sent_s = order.sent_s or now
+                        self._modes_sent = [*self._modes_sent[-9:], (now, order.name)]
+                        link.mav.command_long_send(
+                            link.target_system, AUTOPILOT, URGENT[order.name],
+                            0, 0, 0, 0, 0, 0, 0, 0,
+                        )
+            except Exception as error:  # noqa: BLE001 — a failing link must not end it
+                log.exception("could not send %s", order.name)
+                order.problem = f"it could not be sent: {error}"
+            time.sleep(0.02)
+
+    def change_mode(
+        self, name: str, pressed_s: float | None = None, press: str | None = None
+    ) -> dict:
         """Send a flight mode, and report whether the aircraft says it is in it.
 
         ``pressed_s`` is when the button was pressed, by this computer's clock.
@@ -562,7 +752,14 @@ class CaptureWorker:
         mavlink = mavutil.mavlink
         started, sent = time.monotonic(), None
         pressed_s = started if pressed_s is None else pressed_s
+        if name in URGENT:
+            return self._press_urgent(name, pressed_s, press)
         with self._mode_lock:
+            if self._urgent is not None and self._urgent.state == "sending":
+                raise ModeRefused(
+                    f"{name} was not sent: {_BUTTON[self._urgent.name]} is still being sent. "
+                    "Use your RC transmitter if you have changed your mind"
+                )
             if started - pressed_s > MODE_LATE_S:
                 raise ModeRefused(
                     f"{name} was not sent: it reached the Pi {started - pressed_s:.0f} s "
@@ -570,6 +767,12 @@ class CaptureWorker:
                 )
             if pressed_s < self._mode_pressed_s:
                 raise ModeRefused(f"{name} was not sent: a newer button came first")
+            # Before it counts as the newest, so a refused Resume cannot end a Pause.
+            if name == "AUTO" and (reason := not_airborne_because(self.vehicle)):
+                raise ModeRefused(
+                    f"AUTO was not sent: {reason}. In AUTO the drone could take off "
+                    "by itself. Launch from your RC transmitter"
+                )
             self._mode_pressed_s = pressed_s
             self._mode_commands += 1
             command, before = self._mode_commands, self.vehicle.mode
@@ -599,24 +802,23 @@ class CaptureWorker:
             if sent is None or (not answered and now - sent >= MODE_RESEND_S):
                 # Checked again before every send: it may have landed since.
                 if name == "AUTO" and (reason := not_airborne_because(self.vehicle)):
-                    if sent is not None:
-                        return result(False, reason)
-                    raise ModeRefused(
-                        f"AUTO was not sent: {reason}. In AUTO the drone could take off "
-                        "by itself. Launch from your RC transmitter"
-                    )
+                    return result(False, reason)
                 link = self._link
                 if link is None or not self.link_status.connected:
                     raise RuntimeError("no link to the flight controller")
-                self._mode_unanswered = [
-                    s for s in self._mode_unanswered if now - s[0] < MODE_RESEND_S
-                ] + [(now, command)]
-                link.mav.command_long_send(
-                    link.target_system, AUTOPILOT, mavlink.MAV_CMD_DO_SET_MODE, 0,
-                    mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, _ALLOWED_MODES[name],
-                    0, 0, 0, 0, 0,
-                )
-                sent = time.monotonic()
+                with self._mode_lock:  # so nothing can follow a Land or Return out
+                    if command != self._mode_commands:
+                        continue
+                    self._mode_unanswered = [
+                        s for s in self._mode_unanswered if now - s[0] < MODE_RESEND_S
+                    ] + [(now, command)]
+                    self._modes_sent = [*self._modes_sent[-9:], (now, name)]
+                    link.mav.command_long_send(
+                        link.target_system, AUTOPILOT, mavlink.MAV_CMD_DO_SET_MODE, 0,
+                        mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, _ALLOWED_MODES[name],
+                        0, 0, 0, 0, 0,
+                    )
+                    sent = time.monotonic()
             time.sleep(0.02)
 
     def is_recording(self, session: CaptureSession | None) -> bool:
@@ -731,6 +933,7 @@ class CaptureWorker:
                     )
                 self.telemetry.update(self._link)
                 self._ask_if_simulator(self._link)
+                self._ask_throttle_settings(self._link)
                 msg = self._link.recv_match(blocking=True, timeout=0.5)
                 if msg is None or self._note_missing_param(msg, self._link):
                     continue
@@ -751,7 +954,7 @@ class CaptureWorker:
                 if from_autopilot:
                     if kind == "PARAM_VALUE":
                         self._params[msg.param_id.strip("\x00")] = msg.param_value
-                    elif kind == "COMMAND_ACK":
+                    elif kind in ("COMMAND_ACK", "HEARTBEAT"):
                         self._hear(self._link, msg)
                     elif kind == "MISSION_COUNT" and msg.mission_type == 0:
                         self._mission_replies["count"] = msg
@@ -774,6 +977,9 @@ def _restart_service() -> None:
     is not affected: it flies the mission from its own memory.
     """
     if os.environ.get("INVOCATION_ID"):  # set by systemd
+        # A restart would forget a Land or Return that has not got through yet.
+        while worker.urgent and worker.urgent["state"] == "sending":
+            time.sleep(0.2)
         log.error("the camera could not be recovered: restarting the service")
         worker.photos.flush(timeout_s=3.0)
         os._exit(1)
@@ -978,6 +1184,8 @@ def status() -> dict:
             "heading_deg": vehicle.heading_deg,
             "gps_fix": vehicle.gps_fix.name,
             "satellites": vehicle.satellites,
+            "throttle": worker.throttle,
+            "airborne": not_airborne_because(vehicle) is None,
             "hdop": vehicle.hdop,
             "battery_v": vehicle.battery_v,
             "battery_current_a": vehicle.battery_current_a,
@@ -987,6 +1195,7 @@ def status() -> dict:
         },
         "session": _session_summary(worker.session),
         "last_session": _session_summary(worker.last_session),
+        "urgent": worker.urgent,
     }
 
 
@@ -1256,18 +1465,11 @@ def _load_plan() -> None:
 
 
 def _upload_fence(request: MissionRequest) -> dict:
-    """Enclose the survey in an inclusion fence and switch it on.
-
-    Deliberately built from the flown waypoints rather than the drawn polygon:
-    the flight lines run past the polygon by the edge margin and the aircraft
-    overshoots further while turning, so a fence on the polygon would be
-    breached during a perfectly normal survey.
-    """
+    """Fence exactly the area that was drawn, and switch the fence on."""
     from ..link.fence import (
         FENCE_ACTION_RTL,
         FENCE_TYPE_ALT_AND_POLYGON,
         build_fence,
-        build_fence_around_waypoints,
         contains,
         diff_fence,
         download_fence,
@@ -1277,24 +1479,21 @@ def _upload_fence(request: MissionRequest) -> dict:
     ceiling = request.fence_max_altitude_m or (request.altitude_m + 30.0)
     waypoints = [tuple(w) for w in request.waypoints]
 
-    if request.boundary:
-        fence = build_fence([tuple(v) for v in request.boundary], ceiling)
+    if not request.boundary:
+        # Never guess one from the waypoints: it would reach past the drawn area.
+        raise HTTPException(422, "no boundary was sent, so there is nothing to fence")
+    fence = build_fence([tuple(v) for v in request.boundary], ceiling)
 
-        # The boundary is only a safe fence if the flight actually fits inside
-        # it. Uploading one that clips the mission would abort a good survey
-        # partway through, which is how pilots learn to switch fences off.
-        outside = [w for w in waypoints if not contains(fence, w)]
-        if outside:
-            raise HTTPException(
-                422,
-                f"{len(outside)} of {len(waypoints)} waypoints fall outside the "
-                "drawn boundary, so this fence would abort the mission. Re-plan "
-                "with 'keep inside the boundary' enabled, or fly slower — the "
-                "turn overshoot grows with the square of speed.",
-            )
-    else:
-        # No boundary given: fall back to enclosing the waypoints.
-        fence = build_fence_around_waypoints(waypoints, max_altitude_m=ceiling)
+    # The boundary is only a safe fence if the flight actually fits inside
+    # it. Uploading one that clips the mission would abort a good survey
+    # partway through, which is how pilots learn to switch fences off.
+    outside = [w for w in waypoints if not contains(fence, w)]
+    if outside:
+        raise HTTPException(
+            422,
+            f"{len(outside)} of {len(waypoints)} waypoints fall outside the "
+            "drawn boundary, so this fence would abort the mission. Plan it again",
+        )
 
     try:
         with worker.exclusive_link() as link:
@@ -1403,6 +1602,8 @@ class ModeRequest(BaseModel):
     #: When the button was pressed, by the clock in /status, and that clock's id.
     pressed_s: float
     clock: str
+    #: Names one press of Land or Return, so asking again never starts another.
+    press: str | None = None
 
 
 @app.post("/mode")
@@ -1411,7 +1612,8 @@ def set_mode(request: ModeRequest) -> dict:
 
     Only a short allowlist: LOITER to pause, RTL to come home, LAND to put it down
     now, BRAKE to stop in place, and AUTO to resume, but only in the air.
-    "confirmed" is true only once the aircraft itself reports the new mode.
+    "confirmed" is true only once the aircraft itself reports the new mode. "sending"
+    means a Land or Return is still being repeated, and will be until that happens.
     """
     name = request.mode.upper()
     if name not in _ALLOWED_MODES:
@@ -1419,7 +1621,7 @@ def set_mode(request: ModeRequest) -> dict:
     if request.clock != CLOCK_ID:
         raise HTTPException(412, "the Pi's service has restarted. Press the button again")
     try:
-        return worker.change_mode(name, request.pressed_s)
+        return worker.change_mode(name, request.pressed_s, request.press)
     except ModeRefused as error:
         raise HTTPException(409, str(error))
     except Exception as error:  # noqa: BLE001 — the link can fail in many ways
@@ -1454,6 +1656,8 @@ def list_sessions() -> list[dict]:
             "active": directory.name in recording,
             "flight": info.flight if info else directory.name,
             "part": info.part if info else 1,
+            # Recording never finished: the Pi lost power or stopped in the air.
+            "cut_off": bool(info and info.armed and not info.closed),
         })
     return sessions
 

@@ -221,3 +221,10 @@ def test_every_write_goes_through_the_check(monkeypatch):
     with pytest.raises(_svc.UploadRefused):
         _svc._set_param(fc, "WP_SPD", 5)
     assert fc.written == 0
+
+
+def test_a_fence_is_never_made_up(upload):
+    """Without the drawn area there is nothing to fence, so nothing is written."""
+    fc = FlightController()
+    reply = upload(fc, fence=True)
+    assert reply.status_code == 422 and "boundary" in reply.json()["detail"]

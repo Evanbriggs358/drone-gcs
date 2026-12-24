@@ -22,7 +22,7 @@ offloaded, reconstructed, and viewed as an orthomosaic and 3D model.
 |---|---|
 | Survey planning — grids, GSD, spacing, endurance, wind | ✅ Working |
 | Auto-heading optimisation for maximum coverage | ✅ Working |
-| Geofence — keep-inside boundary with turn overshoot | ✅ Working |
+| Geofence — exactly the drawn boundary, with the flight 5 m inside it | ✅ Working |
 | Ground station UI — map, planning, pre-flight, live tracking | ✅ Working |
 | Mission build, upload, and readback verification | ✅ Working |
 | In-flight controls — pause, resume, return, land | ✅ Working |
@@ -143,7 +143,7 @@ battery. One timed hover calibrates the model to measured reality.
 perimeter, so only under-covered ground *surrounded by good coverage* is reported —
 including ground photographed zero times, which is the case that matters most.
 
-**The grid heading is chosen automatically.** When stay-inside-the-boundary is
+**The grid heading is chosen automatically.** When auto-align is
 enabled, the planner tries every heading from 0–179° and picks the one that
 maximises total flight-line length after the inset. This gets the most coverage out
 of the weakest outer lines without manual tuning.

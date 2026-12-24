@@ -88,6 +88,8 @@ class OffloadResult:
     #: photos were missed.
     log_error: str | None = None
     plan_error: str | None = None
+    #: Triggers the log says produced no photo. Not a failed offload, but worth saying.
+    missed: int = 0
 
     @property
     def downloaded(self) -> int:
@@ -126,6 +128,8 @@ class OffloadResult:
             text += f". {next(e for e in errors if e)}. Offload again to carry on from here"
         elif self.transfers:
             text += ", every file checked"
+        if self.missed:
+            text += f". The camera missed {self.missed} photos in flight"
         return text
 
 
@@ -147,8 +151,54 @@ def _pi_clock(base_url: str) -> tuple[str, float] | None:
     return current, max(offset for name, offset, _ in seen if name == current)
 
 
+def _compare_log(log: Path, photos: list[dict]) -> tuple[str | None, int]:
+    """What is wrong if the photo log and the photos do not match, and how many
+    triggers it says produced no photo."""
+    logged, missed = set(), 0
+    for line in log.read_bytes().splitlines():
+        try:
+            record = json.loads(line)
+            name = record["file"]
+        except (ValueError, KeyError, TypeError):
+            continue  # a power cut can leave half a line
+        if name:
+            logged.add(Path(name).name)
+        else:
+            missed += 1
+    there = {p["name"] for p in photos}
+    if lost := sorted(logged - there):
+        return f"{len(lost)} photos in the log are not on the Pi, starting with {lost[0]}", missed
+    if extra := sorted(there - logged):
+        return (f"the photo log is cut short: {len(extra)} photos are not in it, starting with "
+                f"{extra[0]}, so their positions are unknown"), missed
+    return None, missed
+
+
 def _session_path(session: str) -> str:
     return f"/sessions/{urllib.parse.quote(session, safe='')}"
+
+
+@dataclass
+class FlightResult:
+    """A whole flight: one folder, or several if the Pi restarted in the air."""
+
+    parts: list[str]
+    results: list[OffloadResult]
+    #: Set when the flight itself has a hole in it, however well the rest arrived.
+    problem: str | None = None
+    note: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.problem is None and all(r.complete for r in self.results)
+
+    def summary(self) -> str:
+        text = f"{self.parts[0]}: " + "; ".join(r.summary() for r in self.results)
+        if len(self.parts) > 1:
+            text = f"One flight in {len(self.parts)} folders ({', '.join(self.parts)}): {text}"
+        if self.problem:
+            text = f"INCOMPLETE: {self.problem}. {text}"
+        return f"{self.note}. {text}" if self.note else text
 
 
 class CompanionClient:
@@ -318,9 +368,13 @@ class CompanionClient:
             )
         return result
 
-    def set_mode(self, mode: str) -> dict:
-        """Change the flight mode. The Pi refuses it if it arrives late or out of order."""
-        pressed = time.monotonic()
+    def set_mode(self, mode: str, press: str | None = None, ago_s: float = 0.0) -> dict:
+        """Change the flight mode. The Pi refuses it if it arrives late or out of order.
+
+        ``press`` names one press of Land or Return. Asking again with the same name,
+        and how long ago it was pressed, never starts another.
+        """
+        pressed = time.monotonic() - ago_s
         quick = CompanionClient(self.base_url, timeout=MODE_TIMEOUT_S)
         for last_try in (False, True):
             try:
@@ -331,7 +385,8 @@ class CompanionClient:
                 if clock is None:
                     raise CompanionError("the Pi's software is too old. Update it")
                 name, offset = clock
-                body = {"mode": mode, "clock": name, "pressed_s": pressed + offset}
+                body = {"mode": mode, "clock": name, "pressed_s": pressed + offset,
+                        "press": press}
                 return quick._read_json(urllib.request.Request(
                     f"{self.base_url}/mode",
                     data=json.dumps(body).encode(),
@@ -377,6 +432,9 @@ class CompanionClient:
         except CompanionError as error:
             if photos or error.status != 404:  # with no triggers there is no log
                 result.log_error = f"photo log: {error}"
+        else:
+            result.log_error, result.missed = _compare_log(
+                destination / "captures.jsonl", photos)
         try:
             self._fetch(f"{pi}/plan", destination / "plan.json", attempts)
         except CompanionError as error:
@@ -396,8 +454,40 @@ class CompanionClient:
 
         return result
 
+    def download_flight(
+        self, name: str, destination_root: str | Path, on_progress=None, on_parts=None
+    ) -> FlightResult:
+        """Copy every folder of a flight, and say if any of it is missing."""
+        found = self._flight_sessions(name)
+        parts = [s["name"] for s in found]
+        if on_parts is not None:
+            on_parts(parts)
+        problem = None
+        numbers = {s.get("part", 1) for s in found}
+        missing = sorted(set(range(1, max(numbers) + 1)) - numbers)
+        if missing:
+            problem = (f"part {', '.join(map(str, missing))} of this flight is not on the Pi")
+        elif not any(s.get("log", True) for s in found):
+            problem = "there is no photo log on the Pi for this flight"
+        elif found[-1].get("cut_off"):
+            problem = ("recording was cut off before the drone disarmed, so later photos "
+                       "may never have been taken")
+        note = None
+        if not name.strip():
+            newest = self.sessions()[0]
+            if newest["name"] not in parts:
+                note = f"The newest recording, {newest['name']}, has no photos. This is the one before"
+        results = [
+            self.download_session(part, destination_root, on_progress=on_progress)
+            for part in parts
+        ]
+        return FlightResult(parts, results, problem, note)
+
     def find_flight(self, name: str = "") -> list[str]:
         """The folders of a flight, or of the latest one if no name is given."""
+        return [s["name"] for s in self._flight_sessions(name)]
+
+    def _flight_sessions(self, name: str) -> list[dict]:
         # Newest first, by the Pi's own count: its clock can be wrong.
         sessions = self.sessions()
         name = name.strip()
@@ -417,7 +507,7 @@ class CompanionClient:
             raise CompanionError(
                 f"{chosen['name']} is still being recorded. Land and disarm first"
             )
-        return [s["name"] for s in sorted(parts, key=lambda s: s.get("part", 1))]
+        return sorted(parts, key=lambda s: s.get("part", 1))
 
     def _transfer_photo(
         self, pi: str, transfer: PhotoTransfer, images_dir: Path, attempts: int

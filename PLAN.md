@@ -210,7 +210,7 @@ the installed dialect.
 - Live 2D map with planned vs flown track, telemetry HUD
 - Pre-flight checklist gating launch, mission upload with readback verification
 - Auto-heading optimisation — tries every heading and picks maximum coverage
-- Geofence — keeps the flight inside the drawn boundary, turn overshoot included
+- Geofence — exactly the drawn boundary; the flight, turns included, stays 5 m inside it by default
 - **Exit criteria met:** plan, upload, and watch a full SITL mission from the browser
 
 ### Sprint 4 — Companion service ✅ **DONE**

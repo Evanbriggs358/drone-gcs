@@ -173,7 +173,83 @@ var Planner = (function () {
     return spans;
   }
 
-  function flightLines(polygon, headingDeg, spacing, margin) {
+  // The parts of the horizontal line at y at least `clearance` from every edge.
+  function clearSpans(polygon, y, clearance) {
+    var spans = scanlineSpans(polygon, y);
+    if (clearance <= 0) return spans;
+    for (var i = 0; i < polygon.length; i++) {
+      var near = nearEdge(polygon[i], polygon[(i + 1) % polygon.length], y, clearance);
+      if (!near) continue;
+      var kept = [];
+      spans.forEach(function (s) {
+        [[s[0], Math.min(s[1], near[0])], [Math.max(s[0], near[1]), s[1]]].forEach(function (part) {
+          if (part[1] > part[0]) kept.push(part);
+        });
+      });
+      spans = kept;
+    }
+    return spans;
+  }
+
+  // Where that line is within `reach` of the edge from p to q.
+  function nearEdge(p, q, y, reach) {
+    var found = [];
+    [p, q].forEach(function (end) {
+      var across = reach * reach - (y - end[1]) * (y - end[1]);
+      if (across > 0) found.push(end[0] - Math.sqrt(across), end[0] + Math.sqrt(across));
+    });
+    var length = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (length > 0) {
+      var ux = (q[0] - p[0]) / length, uy = (q[1] - p[1]) / length;
+      var low = -Infinity, high = Infinity;
+      [[ux, (y - p[1]) * uy, 0, length], [uy, -(y - p[1]) * ux, -reach, reach]].forEach(function (r) {
+        if (Math.abs(r[0]) < 1e-9) {
+          if (!(r[2] < r[1] && r[1] < r[3])) { low = 1; high = 0; }
+          return;
+        }
+        var a = (r[2] - r[1]) / r[0], b = (r[3] - r[1]) / r[0];
+        low = Math.max(low, p[0] + Math.min(a, b));
+        high = Math.min(high, p[0] + Math.max(a, b));
+      });
+      if (low < high) found.push(low, high);
+    }
+    return found.length ? [Math.min.apply(null, found), Math.max.apply(null, found)] : null;
+  }
+
+  // Whether the hops between lines, and the overshoots, stay clear of every edge.
+  function keepsClear(lines, polygon, clearance, overshoot) {
+    overshoot -= 0.01;  // it may end exactly on the limit, which rounding would fail
+    var legs = [];
+    lines.forEach(function (line, i) {
+      var s = line[0], e = line[1], length = Math.hypot(e[0] - s[0], e[1] - s[1]);
+      var ox = (e[0] - s[0]) / length * overshoot, oy = (e[1] - s[1]) / length * overshoot;
+      legs.push([[s[0] - ox, s[1] - oy], [e[0] + ox, e[1] + oy]]);
+      if (i + 1 < lines.length) {
+        legs.push([e, lines[i + 1][0]]);
+        legs.push([[e[0] + ox, e[1] + oy], lines[i + 1][0]]);  // coming back from the overshoot
+      }
+    });
+    return legs.every(function (leg) {
+      return polygon.every(function (p, i) {
+        return segmentGap(leg[0], leg[1], p, polygon[(i + 1) % polygon.length]) >
+          Math.max(clearance - 0.01, 0);
+      });
+    });
+  }
+
+  function segmentGap(a, b, p, q) {
+    function side(o, m, n) { return (m[0] - o[0]) * (n[1] - o[1]) - (m[1] - o[1]) * (n[0] - o[0]); }
+    function fromPoint(c, m, n) {
+      var dx = n[0] - m[0], dy = n[1] - m[1], square = dx * dx + dy * dy;
+      var t = square ? ((c[0] - m[0]) * dx + (c[1] - m[1]) * dy) / square : 0;
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(c[0] - m[0] - t * dx, c[1] - m[1] - t * dy);
+    }
+    if (side(a, b, p) * side(a, b, q) < 0 && side(p, q, a) * side(p, q, b) < 0) return 0;
+    return Math.min(fromPoint(a, p, q), fromPoint(b, p, q), fromPoint(p, a, b), fromPoint(q, a, b));
+  }
+
+  function flightLines(polygon, headingDeg, spacing, clearance, overshoot) {
     var angle = headingDeg * Math.PI / 180;
     var rotated = polygon.map(function (p) { return rotate(p, -angle); });
     var ys = rotated.map(function (p) { return p[1]; });
@@ -182,9 +258,9 @@ var Planner = (function () {
     var y = yMin + spacing / 2;
     var flip = false;
     while (y <= yMax) {
-      var spans = scanlineSpans(rotated, y);
+      var spans = clearSpans(rotated, y, clearance);
       for (var s = 0; s < spans.length; s++) {
-        var start = spans[s][0] - margin, end = spans[s][1] + margin;
+        var start = spans[s][0] + overshoot, end = spans[s][1] - overshoot;
         if (end - start < 1) continue;
         var a = [start, y], b = [end, y];
         if (flip) { var tmp = a; a = b; b = tmp; }
@@ -219,37 +295,24 @@ var Planner = (function () {
     return total;
   }
 
-  function optimalHeading(local, lineSpacing, margin) {
-    var best = 0, bestLen = -1;
+  function optimalHeading(local, lineSpacing, clearance, overshoot) {
+    var best = 0, bestLen = -1, bestClear = false;
     for (var deg = 0; deg < 180; deg++) {
-      var lines = flightLines(local, deg, lineSpacing, margin);
+      var lines = flightLines(local, deg, lineSpacing, clearance, overshoot);
       var total = 0;
       for (var i = 0; i < lines.length; i++) {
         total += Math.hypot(lines[i][1][0] - lines[i][0][0], lines[i][1][1] - lines[i][0][1]);
       }
-      if (total > bestLen) { bestLen = total; best = deg; }
+      if (bestClear && total <= bestLen) continue;
+      var clear = lines.length > 0 && keepsClear(lines, local, clearance, overshoot);
+      if ((clear && !bestClear) || (clear === bestClear && total > bestLen)) {
+        bestLen = total; best = deg; bestClear = clear;
+      }
     }
     return best;
   }
 
   // -- Fence ----------------------------------------------------------------
-
-  function convexHull(points) {
-    var sorted = points.slice().sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; });
-    if (sorted.length <= 1) return sorted;
-    function cross(o, a, b) { return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]); }
-    var lower = [];
-    for (var i = 0; i < sorted.length; i++) {
-      while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], sorted[i]) <= 0) lower.pop();
-      lower.push(sorted[i]);
-    }
-    var upper = [];
-    for (var i = sorted.length - 1; i >= 0; i--) {
-      while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], sorted[i]) <= 0) upper.pop();
-      upper.push(sorted[i]);
-    }
-    return lower.slice(0, -1).concat(upper.slice(0, -1));
-  }
 
   function fenceContains(vertices, point, frame) {
     var polygon = vertices.map(function (v) { return frame.toLocal(v); });
@@ -280,10 +343,10 @@ var Planner = (function () {
 
     var turnAccel = 2.5, wpRadius = 2.0, turnPenalty = 6.0;
     var overshoot = Math.pow(req.ground_speed_ms, 2) / (2 * turnAccel) + wpRadius;
-    var margin = req.keep_inside ? -overshoot : 15;
+    var clearance = req.keep_inside ? 5 : 0;
 
     var heading = req.auto_heading
-      ? optimalHeading(local, lineSpacing, margin)
+      ? optimalHeading(local, lineSpacing, clearance, overshoot)
       : req.heading_deg;
 
     var headings = [heading];
@@ -291,7 +354,7 @@ var Planner = (function () {
 
     var allLines = [];
     for (var h = 0; h < headings.length; h++) {
-      allLines = allLines.concat(flightLines(local, headings[h], lineSpacing, margin));
+      allLines = allLines.concat(flightLines(local, headings[h], lineSpacing, clearance, overshoot));
     }
 
     var waypoints = [];
@@ -311,6 +374,13 @@ var Planner = (function () {
 
     // Warnings
     var warnings = [];
+    var clear = keepsClear(allLines, local, clearance, overshoot);
+    if (!allLines.length) {
+      warnings.push("This area is too small to survey at this speed. Draw a larger area or fly slower.");
+    } else if (!clear) {
+      warnings.push("Between two lines the drone would pass too close to the edge, or outside it. " +
+        "Try another line direction, or split the area into two surveys.");
+    }
     var maxSpeed = cam_max_speed(camera, req.altitude_m, req.front_overlap);
     if (req.ground_speed_ms > maxSpeed) {
       warnings.push("Ground speed " + req.ground_speed_ms.toFixed(1) + " m/s outruns the shutter (max " +
@@ -324,12 +394,15 @@ var Planner = (function () {
       warnings.push("Overlap below 60% frequently causes reconstruction holes over low-texture ground such as grass, water, or fresh asphalt.");
     }
     if (req.keep_inside) {
-      warnings.push("Staying inside the boundary: flight lines stop " + overshoot.toFixed(0) +
-        " m short of the edge so the turn overshoot lands inside it. Coverage thins at the very perimeter.");
-      if (overshoot > 40) {
-        warnings.push("At " + req.ground_speed_ms.toFixed(0) + " m/s the aircraft needs " +
-          overshoot.toFixed(0) + " m to turn around, so a wide strip of the boundary goes unflown. Slow down to reclaim it.");
-      }
+      warnings.push("The flight, turns included, stays at least " + clearance + " m inside the fence. Lines end " +
+        (clearance + overshoot).toFixed(0) + " m or more from the edge, so coverage thins at the very perimeter.");
+    } else {
+      warnings.push("The flight stays inside the fence but may come right up to it, so wind or " +
+        "GPS drift could set the fence off.");
+    }
+    if (overshoot > 40) {
+      warnings.push("At " + req.ground_speed_ms.toFixed(0) + " m/s the aircraft needs " +
+        overshoot.toFixed(0) + " m to turn around, so a wide strip of the boundary goes unflown. Slow down to reclaim it.");
     }
 
     // Power / endurance
@@ -373,27 +446,8 @@ var Planner = (function () {
     // Fence preview
     var fencePreview = null;
     try {
-      var fenceVerts, fenceMargin;
-      if (req.keep_inside) {
-        fenceVerts = polygon.slice();
-        fenceMargin = 0;
-      } else {
-        var wpFrame = localFrame(waypoints);
-        var wpLocal = waypoints.map(function (w) { return wpFrame.toLocal(w); });
-        var hull = convexHull(wpLocal);
-        var cx = 0, cy = 0;
-        for (var i = 0; i < hull.length; i++) { cx += hull[i][0]; cy += hull[i][1]; }
-        cx /= hull.length; cy /= hull.length;
-        var expanded = hull.map(function (p) {
-          var dx = p[0] - cx, dy = p[1] - cy;
-          var dist = Math.hypot(dx, dy);
-          if (dist === 0) return p;
-          var scale = (dist + 30) / dist;
-          return [cx + dx * scale, cy + dy * scale];
-        });
-        fenceVerts = expanded.map(function (p) { return wpFrame.toLatLon(p); });
-        fenceMargin = 30;
-      }
+      // Exactly the drawn area. It is never made larger.
+      var fenceVerts = polygon.slice(), fenceMargin = 0;
 
       var ceiling = req.altitude_m + 30;
       var fenceFrame = localFrame(fenceVerts);
@@ -405,7 +459,7 @@ var Planner = (function () {
         vertices: fenceVerts,
         margin_m: fenceMargin,
         max_altitude_m: ceiling,
-        encloses_flight: outside === 0,
+        encloses_flight: clear && outside === 0,
         waypoints_outside: outside,
       };
     } catch (e) { /* not fatal */ }

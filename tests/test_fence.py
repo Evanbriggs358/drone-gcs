@@ -8,18 +8,17 @@ missions and teaches the pilot to switch it off.
 
 from __future__ import annotations
 
+from math import hypot
+
 import pytest
 
 from gcs.link.fence import (
-    DEFAULT_MARGIN_M,
     build_fence,
-    build_fence_around_waypoints,
     contains,
-    convex_hull,
     diff_fence,
 )
 from gcs.planning import PI_CAMERA_MODULE_3 as CAM
-from gcs.planning import SurveyParams, plan_survey
+from gcs.planning import Pattern, SurveyParams, plan_survey
 from gcs.planning.geo import LocalFrame, haversine_m
 
 ORIGIN = (47.6062, -122.3321)
@@ -29,21 +28,6 @@ def square(side_m: float) -> list[tuple[float, float]]:
     frame = LocalFrame(*ORIGIN)
     h = side_m / 2.0
     return [frame.to_latlon(p) for p in ((-h, -h), (h, -h), (h, h), (-h, h))]
-
-
-class TestConvexHull:
-    def test_hull_of_a_square_is_its_corners(self):
-        hull = convex_hull([(0, 0), (10, 0), (10, 10), (0, 10)])
-        assert len(hull) == 4
-
-    def test_interior_points_are_discarded(self):
-        hull = convex_hull([(0, 0), (10, 0), (10, 10), (0, 10), (5, 5), (6, 4)])
-        assert len(hull) == 4
-        assert (5, 5) not in hull
-
-    def test_duplicates_collapse(self):
-        hull = convex_hull([(0, 0), (0, 0), (10, 0), (10, 10), (0, 10)])
-        assert len(hull) == 4
 
 
 def l_shape(side_m: float) -> list[tuple[float, float]]:
@@ -120,78 +104,98 @@ class TestStayInsideTheBoundary:
         fence = build_fence(polygon, max_altitude_m=110.0)
         assert all(contains(fence, (w.lat, w.lon)) for w in plan.waypoints)
 
-    def test_opting_out_flies_beyond_the_boundary(self):
-        """The old behaviour is still available, and demonstrably different."""
-        polygon = square(300.0)
-        outside_plan = plan_survey(
-            polygon, CAM,
-            SurveyParams(altitude_m=80.0, keep_inside=False, edge_margin_m=25.0),
-        )
-        fence = build_fence(polygon, max_altitude_m=110.0)
-        assert any(
-            not contains(fence, (w.lat, w.lon)) for w in outside_plan.waypoints
-        )
+    @pytest.mark.parametrize("keep_inside", [True, False])
+    def test_a_one_line_survey_fits_its_fence(self, keep_inside):
+        frame = LocalFrame(*ORIGIN)
+        strip = [frame.to_latlon(p) for p in ((0, 0), (120, 0), (120, 24), (0, 24))]
+        plan = plan_survey(strip, CAM, SurveyParams(
+            altitude_m=30.0, ground_speed_ms=4.0, side_overlap=0.5, heading_deg=0.0,
+            keep_inside=keep_inside))
+        fence = build_fence(strip, max_altitude_m=60.0)
+        assert plan.line_count == 1 and plan.clear_of_edge
+        assert all(contains(fence, (w.lat, w.lon)) for w in plan.waypoints)
 
 
-class TestEnclosure:
-    def test_every_waypoint_falls_inside(self):
-        """The whole point. A waypoint outside the fence aborts the mission."""
-        plan = plan_survey(square(300.0), CAM, SurveyParams(altitude_m=80.0))
-        waypoints = [(w.lat, w.lon) for w in plan.waypoints]
-        fence = build_fence_around_waypoints(waypoints, max_altitude_m=110.0)
+# -- how close the whole flight comes to the edge -------------------------------
 
-        outside = [w for w in waypoints if not contains(fence, w)]
-        assert not outside, f"{len(outside)} waypoints fell outside the fence"
 
-    def test_the_fence_clears_the_waypoints_by_the_margin(self):
-        """Turns overshoot the last waypoint, so the boundary must sit beyond it."""
-        plan = plan_survey(square(300.0), CAM, SurveyParams(altitude_m=80.0))
-        waypoints = [(w.lat, w.lon) for w in plan.waypoints]
-        fence = build_fence_around_waypoints(waypoints, max_altitude_m=110.0, margin_m=40.0)
+def slanted(_size):
+    """Nothing in it is parallel to anything else."""
+    frame = LocalFrame(*ORIGIN)
+    return [frame.to_latlon(p) for p in ((0, 0), (190, 35), (150, 160), (20, 120))]
 
-        # Nearest fence vertex to any waypoint should be roughly a margin away.
-        closest = min(
-            haversine_m(v, w) for v in fence.vertices for w in waypoints
-        )
-        assert closest > 20.0
 
-    def test_a_survey_polygon_alone_would_not_enclose_the_flight(self):
-        """Why the fence is built from waypoints rather than the drawn shape:
-        the flight lines run past the polygon by the edge margin."""
-        polygon = square(300.0)
-        plan = plan_survey(
-            polygon, CAM,
-            SurveyParams(altitude_m=80.0, keep_inside=False, edge_margin_m=25.0),
-        )
-        waypoints = [(w.lat, w.lon) for w in plan.waypoints]
+def triangle(size):
+    frame = LocalFrame(*ORIGIN)
+    return [frame.to_latlon(p) for p in ((0, 0), (size, 0), (size * 0.3, size * 0.8))]
 
-        tight = build_fence(polygon, max_altitude_m=110.0)
-        assert any(not contains(tight, w) for w in waypoints)
 
-    def test_crosshatch_is_enclosed_too(self):
-        from gcs.planning import Pattern
+def closest_to_edge(polygon, plan, overshoot):
+    """Walk the flight in half-metre steps, overshoots included. Negative is outside."""
+    frame = LocalFrame.centred_on(polygon)
+    corners = [frame.to_local(p) for p in polygon]
+    edges = list(zip(corners, corners[1:] + corners[:1]))
+    fence = build_fence(polygon, 100.0)
 
-        plan = plan_survey(
-            square(300.0), CAM,
-            SurveyParams(altitude_m=80.0, pattern=Pattern.CROSSHATCH),
-        )
-        waypoints = [(w.lat, w.lon) for w in plan.waypoints]
-        fence = build_fence_around_waypoints(waypoints, max_altitude_m=110.0)
-        assert all(contains(fence, w) for w in waypoints)
+    def gap(x, y):
+        best = float("inf")
+        for (x1, y1), (x2, y2) in edges:
+            dx, dy = x2 - x1, y2 - y1
+            t = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)))
+            best = min(best, hypot(x - x1 - t * dx, y - y1 - t * dy))
+        return best if contains(fence, frame.to_latlon((x, y))) else -best
+
+    points = [frame.to_local((w.lat, w.lon)) for w in plan.waypoints]
+    closest = float("inf")
+    for i, (a, b) in enumerate(zip(points, points[1:])):
+        length, extra = hypot(b[0] - a[0], b[1] - a[1]), 0 if i % 2 else overshoot
+        steps = int(2 * (length + 2 * extra)) + 1
+        for n in range(steps + 1):
+            along = (n / steps * (length + 2 * extra) - extra) / length
+            closest = min(closest, gap(a[0] + (b[0] - a[0]) * along, a[1] + (b[1] - a[1]) * along))
+        if i % 2 == 0 and i + 2 < len(points):  # swinging back from the overshoot
+            tip = [b[k] + (b[k] - a[k]) / length * overshoot for k in (0, 1)]
+            onto = points[i + 2]
+            for n in range(201):
+                closest = min(closest, gap(*(tip[k] + (onto[k] - tip[k]) * n / 200 for k in (0, 1))))
+    return closest
+
+
+@pytest.mark.parametrize("speed", [4.0, 8.0])
+@pytest.mark.parametrize("pattern", list(Pattern))
+@pytest.mark.parametrize("heading", [None, 0.0, 37.0, 90.0])
+@pytest.mark.parametrize("shape", [square, l_shape, slanted, triangle])
+def test_lines_and_turns_stay_5_m_inside(shape, heading, pattern, speed):
+    polygon = shape(200.0)
+    params = SurveyParams(
+        altitude_m=40.0, ground_speed_ms=speed, side_overlap=0.6, pattern=pattern,
+        heading_deg=heading or 0.0, auto_heading=heading is None)
+    plan = plan_survey(polygon, CAM, params)
+    closest = closest_to_edge(polygon, plan, params.turn_overshoot_m)
+    assert plan.waypoints
+    if plan.clear_of_edge:
+        assert closest > 4.9, "a plan that comes closer must say so"
+    else:
+        assert closest < 5.0, "a plan that keeps clear must not be turned down"
+    if shape is not l_shape:  # with no notch there is always a way
+        assert closest > 4.9
+
+
+def test_without_the_spare_room_it_still_stays_inside():
+    params = SurveyParams(altitude_m=40.0, ground_speed_ms=4.0, keep_inside=False)
+    plan = plan_survey(slanted(0), CAM, params)
+    assert plan.clear_of_edge
+    assert -0.01 < closest_to_edge(slanted(0), plan, params.turn_overshoot_m) < 4
+
+
+def test_an_area_with_no_room_says_so():
+    plan = plan_survey(square(12.0), CAM, SurveyParams(altitude_m=30.0, ground_speed_ms=4.0))
+    assert plan.waypoints == [] and any("too small" in w for w in plan.warnings)
 
 
 class TestGeometry:
-    def test_a_bigger_margin_makes_a_bigger_fence(self):
-        waypoints = square(200.0)
-        small = build_fence_around_waypoints(waypoints, 100.0, margin_m=10.0)
-        large = build_fence_around_waypoints(waypoints, 100.0, margin_m=80.0)
-        centre = ORIGIN
-        assert max(haversine_m(centre, v) for v in large.vertices) > max(
-            haversine_m(centre, v) for v in small.vertices
-        )
-
     def test_a_point_well_outside_is_not_contained(self):
-        fence = build_fence_around_waypoints(square(200.0), 100.0, margin_m=20.0)
+        fence = build_fence(square(200.0), 100.0)
         frame = LocalFrame(*ORIGIN)
         assert not contains(fence, frame.to_latlon((5000.0, 5000.0)))
 
@@ -207,12 +211,6 @@ class TestValidation:
     def test_too_few_waypoints_is_rejected(self):
         with pytest.raises(ValueError, match="at least 3"):
             build_fence([ORIGIN, (47.61, -122.33)], 100.0)
-
-    def test_collinear_waypoints_are_rejected(self):
-        frame = LocalFrame(*ORIGIN)
-        line = [frame.to_latlon((x, 0.0)) for x in (0.0, 50.0, 100.0, 150.0)]
-        with pytest.raises(ValueError, match="collinear"):
-            build_fence_around_waypoints(line, 100.0)
 
 
 class TestReadback:

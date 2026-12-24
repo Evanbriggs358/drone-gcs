@@ -49,6 +49,8 @@ class _FakeWorker:
         self.terrain = SrtmTileCache(photo_root / "_srtm")
 
     aircraft = "unknown"
+    throttle = "unknown"
+    urgent = None
 
     def is_recording(self, session):
         return session is not None and session is self.session

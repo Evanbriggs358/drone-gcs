@@ -15,8 +15,7 @@ Room for the turn is made by holding the *flight lines* inside the boundary
 decelerates and turns short of the edge, so the overshoot lands inside the
 boundary rather than beyond it.
 
-:func:`build_fence_around_waypoints` remains for the opposite case — an area of
-interest with open ground around it, where flying slightly outside is harmless.
+There is no way to make the fence larger than the drawing.
 """
 
 from __future__ import annotations
@@ -29,11 +28,6 @@ from pymavlink import mavutil
 from ..planning.geo import LatLon, LocalFrame
 
 mavlink = mavutil.mavlink
-
-#: Metres beyond the outermost waypoint. Has to cover the deceleration and turn
-#: at the end of a flight line, which overshoots by roughly the stopping
-#: distance at cruise speed.
-DEFAULT_MARGIN_M = 40.0
 
 #: FENCE_ACTION. 1 is RTL-or-land, the sane default: come home rather than
 #: continue outside the boundary.
@@ -57,36 +51,6 @@ class Fence:
     @property
     def vertex_count(self) -> int:
         return len(self.vertices)
-
-
-def convex_hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    """Andrew's monotone chain hull, counter-clockwise.
-
-    A hull rather than the drawn outline: a concave survey area would otherwise
-    need polygon offsetting, which is fiddly and easy to get subtly wrong. A
-    hull is more permissive than the drawn shape but still a hard boundary, and
-    being slightly generous is the right way to err for a fence.
-    """
-    unique = sorted(set(points))
-    if len(unique) <= 2:
-        return unique
-
-    def cross(o, a, b) -> float:
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-
-    lower: list[tuple[float, float]] = []
-    for point in unique:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], point) <= 0:
-            lower.pop()
-        lower.append(point)
-
-    upper: list[tuple[float, float]] = []
-    for point in reversed(unique):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], point) <= 0:
-            upper.pop()
-        upper.append(point)
-
-    return lower[:-1] + upper[:-1]
 
 
 def build_fence(polygon: list[LatLon], max_altitude_m: float) -> Fence:
@@ -113,49 +77,6 @@ def build_fence(polygon: list[LatLon], max_altitude_m: float) -> Fence:
         vertices=list(polygon),
         max_altitude_m=max_altitude_m,
         margin_m=0.0,
-    )
-
-
-def build_fence_around_waypoints(
-    waypoints: list[LatLon],
-    max_altitude_m: float,
-    margin_m: float = DEFAULT_MARGIN_M,
-) -> Fence:
-    """A permissive fence enclosing every waypoint plus a margin.
-
-    Convex, so it may cover ground the drawn boundary excluded. Only appropriate
-    when the boundary marks an area of interest with clear space around it —
-    never when it traces obstacles.
-    """
-    if len(waypoints) < 3:
-        raise ValueError("a fence needs at least 3 waypoints to enclose")
-
-    frame = LocalFrame.centred_on(waypoints)
-    local = [frame.to_local(w) for w in waypoints]
-    hull = convex_hull(local)
-
-    if len(hull) < 3:
-        raise ValueError("waypoints are collinear; cannot build a fence around them")
-
-    centre_x = sum(x for x, _ in hull) / len(hull)
-    centre_y = sum(y for _, y in hull) / len(hull)
-
-    expanded = []
-    for x, y in hull:
-        dx, dy = x - centre_x, y - centre_y
-        distance = (dx * dx + dy * dy) ** 0.5
-        if distance == 0:
-            expanded.append((x, y))
-            continue
-        # Push each vertex directly away from the centre. For a convex hull this
-        # always encloses the original, which is the property that matters.
-        scale = (distance + margin_m) / distance
-        expanded.append((centre_x + dx * scale, centre_y + dy * scale))
-
-    return Fence(
-        vertices=[frame.to_latlon(p) for p in expanded],
-        max_altitude_m=max_altitude_m,
-        margin_m=margin_m,
     )
 
 
