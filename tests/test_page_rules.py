@@ -230,6 +230,8 @@ def test_a_failed_pause_sends_the_pilot_to_the_transmitter():
     for said in (refused, unsent):
         assert said["tone"] == "bad" and "Pause FAILED" in said["text"]
         assert "Use your RC transmitter now" in said["text"] and TAKE_OVER in said["text"]
+        # AltHold still holds height without GPS. In Stabilize the pilot has to.
+        assert said["text"].index("AltHold") < said["text"].index("Stabilize")
     assert "refused" in refused["text"] and "last reported AUTO" in refused["text"]
 
 

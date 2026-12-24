@@ -154,7 +154,7 @@ var Rules = (function () {
     return {
       tone: "bad",
       text: label + " FAILED: " + why + ". Use your RC transmitter" + (label === "Pause" ?
-        " now: " + TAKE_OVER + ". If Loiter does not hold it, switch to Stabilize and fly by hand." :
+        " now: " + TAKE_OVER + ". If Loiter does not hold it, switch to AltHold. Stabilize is the last resort." :
         "."),
     };
   }

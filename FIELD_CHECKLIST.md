@@ -7,7 +7,8 @@ Your transmitter is always in charge. If anything looks wrong, use it, not the p
 - [ ] Batteries charged (drone, transmitter, laptop). Space on the Pi and the laptop
 - [ ] Plan the survey and click **Save flight**. On the Pi's hotspot the laptop has no
       internet, so the map pictures may not load in the field
-- [ ] Mode switch has **Loiter** and **Auto** positions, and you know which is which
+- [ ] The transmitter can reach **Loiter**, **Auto**, **AltHold** and **Stabilize**, and you know
+      which switch position is which
 - [ ] **Airspace checked** for this place and day (B4UFLY or a LAANC app), and approved if needed
 - [ ] **TRUST card** with you, on paper or your phone
 - [ ] **Registration number on the outside of the drone**, where you can read it, and the
@@ -45,7 +46,9 @@ Your transmitter is always in charge. If anything looks wrong, use it, not the p
       says NOT CONFIRMED or FAILED, use the transmitter
 - [ ] While paused, the sticks do nothing. **To take over: centre the throttle, then move the
       mode switch to Loiter.** If it is already on Loiter, move it off and back
-- [ ] Loiter does not hold it (no GPS)? Switch to **Stabilize** and fly by hand
+- [ ] Loiter does not hold it (no GPS)? Switch to **AltHold** first: with the throttle centred it
+      holds height, but it drifts with the wind, so steer it home and land. **Stabilize** is the
+      last resort: there you hold height by hand too
 - [ ] It lands and disarms by itself. Throttle down, switch out of Auto, confirm **disarmed**
 
 ## Before you leave

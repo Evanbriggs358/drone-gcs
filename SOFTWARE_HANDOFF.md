@@ -28,9 +28,13 @@ so it can fly an autonomous survey and bring back geotagged photos by Jan 11, 20
 | Motors | Outputs 1-4, remapped: `SERVO1..4_FUNCTION` = 36, 33, 34, 35. Do not change |
 | Motor direction | `SERVO_BLH_RVMASK` = 5. Do not change |
 | Board mounting | `AHRS_ORIENTATION` = Yaw180 |
-| Companion | Raspberry Pi 4B (4 GB), Bookworm, Camera Module 3 |
-| Pi network | Its own hotspot, Pi address `10.42.0.1` |
+| Companion | Raspberry Pi 4B (8 GB), Raspberry Pi OS Trixie (Debian 13), Python 3.13, Camera Module 3 |
+| Pi network | Joins the home WiFi by itself. User `pi`, address `192.168.86.36` on Dec 24, 2026; try `raspberrypi.local` if it has moved. It has **no hotspot**, so nothing links it to the laptop in the field until one is set up |
+| Pi software | Current code in `~/drone-gcs`, not yet started at boot. The old copy is in `~/drone-gcs-old`. The old service and `mavlink-router` are turned off |
 | Laptop | Windows, Python run with `py` |
+
+**Never run `~/flash_firmware.sh` on the Pi.** It writes Kakute H7 firmware over the Pi's
+GPIO pins. That is the old board, and it must never go onto the Matek.
 
 Motors and accelerometer are done. Compass and radio calibration are not confirmed yet.
 
@@ -174,7 +178,8 @@ Set these in Mission Planner, with Evan's approval:
 | `AUTO_OPTIONS` | 2 | Lets AUTO take off without raising the throttle |
 | `CAM_AUTO_ONLY` | 1 for surveys, **0 for the walk test** | Stops distance triggers outside AUTO, so an early RTL does not keep taking photos. Defaults to 0. Pre-flight warns if it is not 1 |
 | `RTL_ALT_M` | Above the tallest obstacle, below the fence ceiling | Defaults to 15 m. Called `RTL_ALT`, in cm, before 4.7 |
-| `FLTMODE1..6` | One switch position on 3 (Auto) and one on 5 (Loiter) | The survey is started, and stopped by hand, from the transmitter. The simulator has these by default; check the real one |
+| `FLTMODE1..6` | One switch position on 3 (Auto), one on 5 (Loiter) and one on 0 (Stabilize) | The survey is started, and stopped by hand, from the transmitter. The simulator has these by default; check the real one |
+| AltHold on the transmitter's mode switch | `FLTMODE` value 2. If the switch has no position left, `RCx_OPTION` = 70 puts it on another switch | It is the first fallback if GPS fails: it still holds height. Stabilize is the last resort |
 | `BATT_MONITOR` | The type that matches the power sensor. Not 0 | Without it there is no battery reading and no low-battery return. The simulator has it by default; check the real one |
 
 ArduCopter 4.7 renamed many parameters and changed units from cm to m. Check names against
