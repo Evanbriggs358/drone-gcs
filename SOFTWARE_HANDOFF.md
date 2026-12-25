@@ -171,6 +171,22 @@ so it is never powered from two sources.
 8. **Then add mavlink-router,** so Mission Planner and the service can share the link.
    Get the direct serial link working first.
 
+## Unexplained crash on Dec 24, 2026
+
+One of three test processes on the Pi ended with "Aborted" (SIGABRT) **after** all its tests had
+passed, while Python was shutting down.
+
+- Commit `aee2206`, Python 3.13.5, three pytest processes at once. 844 tests passed
+- Which of the three it was is not known, and its output was not kept, so there is no error message
+- It did not happen again in a second full run, in 18 runs of the camera tests, in 40 runs of a small
+  program that logs heavily while stopping, or in 8 starts and stops of the real service
+- A guess, not confirmed: a background thread was still writing a log message as Python shut down
+
+If it happens again there will be evidence. `bash deploy/test-pi.sh` runs the Pi's tests and keeps the
+output, the position of every thread and the process memory in `~/crash-logs`. The service writes the
+position of every thread to `~/crash-logs/companion.txt` if it crashes. It does not save its memory,
+because writing that to a slow card would delay the restart.
+
 ## Flight controller parameters this software needs
 
 Set these in Mission Planner, with Evan's approval:

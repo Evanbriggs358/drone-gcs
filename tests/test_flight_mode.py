@@ -506,7 +506,7 @@ def test_every_real_link_reports_to_the_flight_buttons(monkeypatch):
     link = SimpleNamespace(write=lambda data: None, message_hooks=[])
     monkeypatch.setattr(mavutil, "mavlink_connection", lambda *a, **k: link)
     worker = _svc.CaptureWorker(PiCamera())
-    assert worker._connect() is link and link.message_hooks == [worker._hear]
+    assert worker._connect() is link and worker._hear in link.message_hooks
 
 
 # -- buttons held up by the WiFi -----------------------------------------------

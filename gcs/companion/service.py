@@ -30,10 +30,11 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from ..link.counter import LinkCounter
 from ..link.param_error import DOES_NOT_EXIST, parse_param_error
 from ..link.state import (
     FRESH_S,
@@ -44,6 +45,7 @@ from ..link.state import (
     throttle_position,
 )
 from ..link.streams import AUTOPILOT, TelemetryRequester
+from ..link.watch_only import WatchOnly
 from .camera import Camera, open_camera
 from .camera_guard import CameraBusy, GuardedCamera
 from .capture import (
@@ -73,6 +75,8 @@ USE_FAKE_CAMERA = os.environ.get("DRONE_FAKE_CAMERA", "").lower() in {"1", "true
 #: one behind a MAVLink router on the Pi has a local address too.
 SIMULATOR = os.environ.get("DRONE_SIMULATOR", "").lower() in {"1", "true", "yes"}
 
+#: For bench tests of the link: ask for readings, and refuse everything else.
+WATCH_ONLY = os.environ.get("DRONE_WATCH_ONLY", "").lower() in {"1", "true", "yes"}
 
 #: Only a simulator has this parameter. A real aircraft says it does not exist.
 SIMULATOR_PARAM = "SIM_SPEEDUP"
@@ -205,6 +209,8 @@ class CaptureWorker:
             camera, reopen_camera or (lambda: camera), give_up=give_up
         )
         self.link_status = LinkStatus()
+        self.link_quality = LinkCounter()
+        self.watch_only = WatchOnly() if WATCH_ONLY else None
         self.vehicle = VehicleState()
         self.session: CaptureSession | None = None
         self.service: CaptureService | None = None
@@ -473,6 +479,10 @@ class CaptureWorker:
         else:
             link = mavutil.mavlink_connection(FC_ENDPOINT, baud=FC_BAUD)
         _one_write_at_a_time(link)
+        if self.watch_only:
+            self.watch_only.guard(link)
+        self.link_quality.new_connection()
+        link.message_hooks.append(lambda _link, msg: self.link_quality.note(msg))
         # Also called for messages read by an upload, which the capture loop never sees.
         link.message_hooks.append(self._hear)
         return link
@@ -1016,6 +1026,18 @@ class CaptureWorker:
 # -- web layer -------------------------------------------------------------
 
 app = FastAPI(title="drone-gcs companion", docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def _refuse_when_watching(request: Request, call_next):
+    """Say so at once. WatchOnly would stop it anyway, but without telling anybody."""
+    if worker.watch_only is not None and request.method not in ("GET", "HEAD"):
+        # 409, because the page keeps repeating Land and Return after other errors.
+        return JSONResponse(status_code=409, content={
+            "detail": "This is a link test. The service can only watch, so nothing was sent."})
+    return await call_next(request)
+
+
 def _restart_service() -> None:
     """End this process so systemd starts a fresh one, which rejoins the flight.
 
@@ -1189,6 +1211,7 @@ def health() -> dict:
         "camera": type(worker.camera).__name__,
         **_what_is_real(),
         "fc_endpoint": FC_ENDPOINT,
+        "watch_only": worker.watch_only is not None,
         "free_disk_gb": round(usage.free / 1024**3, 1),
         "total_disk_gb": round(usage.total / 1024**3, 1),
         "link": asdict(worker.link_status),
@@ -1220,6 +1243,8 @@ def status() -> dict:
         **_what_is_real(),
         "clock": _clock(),
         "link": asdict(worker.link_status),
+        "link_quality": worker.link_quality.as_dict(),
+        "watch_only": worker.watch_only.as_dict() if worker.watch_only else None,
         "camera": {**worker.guard.status(), "lens": getattr(worker.camera, "lens", None)},
         "saving": {**worker.photos.saver.status(), "power_off": worker.power_off},
         "vehicle": {

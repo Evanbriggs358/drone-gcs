@@ -2,8 +2,8 @@
 
 | Test | What it does | Status |
 |---|---|---|
-| 1. Listen | The Pi only listens. Nothing is sent | Approved Dec 24, 2026. One step at a time |
-| 2. Live data | Our service asks for readings, and the page shows them for 5 minutes | Prepared. **Needs its own approval** |
+| 1. Listen | The Pi only listens. Nothing is sent | **Passed Dec 24, 2026.** 60 heartbeats in 60 s, twice: alone, and with Mission Planner connected. None damaged or missing, 0 bytes sent |
+| 2. Live data | Our service asks for readings, and the page shows them for 5 minutes | **Passed Dec 24, 2026.** 7,272 messages, none damaged or missing. No setting changed |
 
 Neither test changes a setting, uploads anything, changes the flight mode or arms.
 
@@ -67,7 +67,7 @@ none damaged or missing and 0 bytes sent.
 
 ## Test 2: live data for 5 minutes
 
-**Do not start until Evan approves it.** The new code must be on the Pi first.
+**Ask Evan before running it again.** The new code must be on the Pi first.
 
 The service runs with `DRONE_WATCH_ONLY=1`. Every message is checked just before it is written to the port.
 Only two kinds get through: "send me this reading this often" and "what is this setting?". Anything else is

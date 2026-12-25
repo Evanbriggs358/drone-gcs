@@ -10,6 +10,8 @@ Environment:
     DRONE_FC_BAUD       serial baud rate (default 921600)
     DRONE_PHOTO_ROOT    where flights are stored (default ~/flights)
     DRONE_FAKE_CAMERA   set to 1 to run without a real camera
+    DRONE_WATCH_ONLY    set to 1 to ask for readings and refuse everything else
+    DRONE_CRASH_LOG     where a crash is written (default ~/crash-logs/companion.txt)
     DRONE_SIMULATOR     set to 1 when the flight controller is a simulator
 """
 
@@ -30,11 +32,17 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
-    from .service import FC_ENDPOINT, PHOTO_ROOT, USE_FAKE_CAMERA
+    from . import crash_log
+
+    crash_log.start()  # before the camera and MAVLink libraries are loaded
+
+    from .service import FC_ENDPOINT, PHOTO_ROOT, USE_FAKE_CAMERA, WATCH_ONLY
 
     print(f"Flight controller : {FC_ENDPOINT}")
     print(f"Photo storage     : {PHOTO_ROOT}")
     print(f"Camera            : {'FAKE (testing only)' if USE_FAKE_CAMERA else 'Pi Camera Module 3'}")
+    if WATCH_ONLY:
+        print("WATCH ONLY        : asks for readings, and refuses everything else")
     print(f"Listening on      : http://{args.host}:{args.port}")
 
     uvicorn.run(

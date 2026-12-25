@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from gcs.companion.camera import Photo
 from gcs.companion.capture import PhotoQueue
+from gcs.link.counter import LinkCounter
 
 _svc = importlib.import_module("gcs.companion.service")
 
@@ -42,6 +43,8 @@ class _FakeWorker:
         self.camera = camera
         self.guard = GuardedCamera(camera, lambda: camera)
         self.link_status = _FakeLinkStatus()
+        self.link_quality = LinkCounter()
+        self.watch_only = None
         self.vehicle = _make_vehicle()
         self.session = None
         self.last_session = None

@@ -400,6 +400,7 @@ def test_a_laptop_that_went_away_cannot_hold_up_the_shutdown(monkeypatch):
     given = {}
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: given.update(kw))
     monkeypatch.setattr(sys, "argv", ["companion"])
+    monkeypatch.setattr("gcs.companion.crash_log.start", lambda: None)  # not the real log
     program.main()
     assert 0 < given["timeout_graceful_shutdown"] <= 10
 
