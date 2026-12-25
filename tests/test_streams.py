@@ -55,7 +55,8 @@ class FakeLink:
         )
 
     def requested(self) -> set[str]:
-        return {mavlink.mavlink_map[a[4]].msgname for a in self.sent}
+        return {mavlink.mavlink_map[a[4]].msgname for a in self.sent
+                if a[2] == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL}
 
     def close(self):
         self.closed = True

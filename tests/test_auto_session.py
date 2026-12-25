@@ -680,7 +680,12 @@ class ParamLink:
     def __getattr__(self, name):
         raise AssertionError(f"only a read is allowed, not {name}")
 
+    def command_long_send(self, _s, _c, command, _n, message, *_):
+        assert (command, message) == (512, 148)  # which board it is
+
     def param_request_read_send(self, system, component, name, index):
+        if name != b"CAM_AUTO_ONLY":
+            return  # the service asks about other settings too
         self.sent.append((system, component, name, index))
         if len(self.sent) > self.ignore:
             for component, value in ((154, 9.0), (1, self.value)):

@@ -82,10 +82,16 @@ SIMULATOR = os.environ.get("DRONE_SIMULATOR", "").lower() in {"1", "true", "yes"
 #: For bench tests of the link: ask for readings, and refuse everything else.
 WATCH_ONLY = os.environ.get("DRONE_WATCH_ONLY", "").lower() in {"1", "true", "yes"}
 
-#: Only a simulator has this parameter. A real aircraft says it does not exist.
+
+#: The drone's own board, by the number ArduPilot gave it: the Matek H7A3-SLIM. It is built
+#: into the firmware for that board, and a simulator reports 0. Checked on the real one.
+REAL_BOARD_ID = 1149
+#: Only a simulator has this parameter. Firmware for another board may say it does not
+#: exist, which also proves it is real, but 4.7.3 on the Matek does not answer at all.
 SIMULATOR_PARAM = "SIM_SPEEDUP"
-#: How often to ask, until there is an answer.
+#: How often to ask, until there is an answer, and when to give up. Pre-flight asks again.
 ASK_IF_SIMULATOR_EVERY_S = 1.0
+ASK_IF_SIMULATOR_TIMES = 5
 #: How long pre-flight waits for the answer. Long enough to ask more than once.
 SIMULATOR_ANSWER_S = 2.5
 
@@ -243,8 +249,9 @@ class CaptureWorker:
         #: The mission as reported: "count", and then each item by number.
         self._mission_replies: dict = {}
         self._query_lock = threading.Lock()
-        #: The aircraft itself said it does not have SIMULATOR_PARAM.
+        #: The aircraft itself gave proof that it is not a simulator.
         self._says_real = False
+        self._times_asked = 0
         self._asked_if_simulator = float("-inf")
         #: Counts mode commands, so an older one stops once a newer one is sent.
         self._mode_commands = 0
@@ -613,6 +620,7 @@ class CaptureWorker:
 
     def wait_for_aircraft(self, timeout_s: float) -> str:
         """Give the aircraft a moment to say what it is."""
+        self._times_asked = 0  # it may have given up
         deadline = time.monotonic() + timeout_s
         while self.aircraft == "unknown" and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -621,7 +629,7 @@ class CaptureWorker:
     def _forget_aircraft(self) -> None:
         self._says_real = False
         self._params.pop(SIMULATOR_PARAM, None)
-        self._asked_if_simulator = float("-inf")
+        self._asked_if_simulator, self._times_asked = float("-inf"), 0
         for name in THROTTLE_SETTINGS:
             self._params.pop(name, None)
 
@@ -649,14 +657,29 @@ class CaptureWorker:
                 )
 
     def _ask_if_simulator(self, link) -> None:
-        """Keep asking until there is an answer. Reads only."""
+        """Ask a few times, until there is an answer. Reads only."""
+        from pymavlink import mavutil
+
         now = time.monotonic()
         if (self.aircraft == "unknown"
+                and self._times_asked < ASK_IF_SIMULATOR_TIMES
                 and now - self._asked_if_simulator >= ASK_IF_SIMULATOR_EVERY_S):
             self._asked_if_simulator = now
+            self._times_asked += 1
+            link.mav.command_long_send(
+                link.target_system, AUTOPILOT, mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, 0,
+                mavutil.mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0,
+            )
             link.mav.param_request_read_send(
                 link.target_system, AUTOPILOT, SIMULATOR_PARAM.encode(), -1
             )
+
+    def _note_board(self, msg) -> None:
+        board = msg.board_version >> 16
+        if board == REAL_BOARD_ID:
+            self._says_real = True
+        else:
+            log.warning("board number %d is not this drone's (%d)", board, REAL_BOARD_ID)
 
     def _note_missing_param(self, msg, link) -> bool:
         """Handle a "does not exist" reply. True if the message was one of those.
@@ -1014,6 +1037,8 @@ class CaptureWorker:
                 if from_autopilot:
                     if kind == "PARAM_VALUE":
                         self._params[msg.param_id.strip("\x00")] = msg.param_value
+                    elif kind == "AUTOPILOT_VERSION":
+                        self._note_board(msg)
                     elif kind in ("COMMAND_ACK", "HEARTBEAT"):
                         self._hear(self._link, msg)
                     elif kind == "MISSION_COUNT" and msg.mission_type == 0:

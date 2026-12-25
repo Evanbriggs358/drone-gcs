@@ -56,7 +56,7 @@ def items(**changes):
 class Aircraft:
     """Answers reads. Any attempt to write to it is an error."""
 
-    def __init__(self, mission=(), lose=0, simulator=False, silent=False, **settings):
+    def __init__(self, mission=(), lose=0, simulator=False, silent=False, board=None, **settings):
         self.mav, self.target_system = self, 0
         self.message_hooks = []
         self.settings = {**SETTINGS, **settings}
@@ -64,6 +64,7 @@ class Aircraft:
             self.settings["SIM_SPEEDUP"] = 1
         #: Reply to a request for a parameter this aircraft does not have.
         self.no_such_param = lambda name: None
+        self.board, self.board_component, self.asked = board, 1, 0
         self.mission, self.lose, self.silent = list(mission), lose, silent
         self.inbox, self.beats, self.closed, self.next_beat = [], [heartbeat()], False, 0.0
 
@@ -76,8 +77,15 @@ class Aircraft:
         else:
             self.inbox.append(msg)
 
+    def command_long_send(self, _s, _c, command, _n, message, *_):
+        assert (command, message) == (512, 148), "only asking for the board is allowed"
+        if self.board is not None:
+            self._answer(Msg(kind="AUTOPILOT_VERSION", board_version=self.board << 16,
+                             component=self.board_component))
+
     def param_request_read_send(self, _s, _c, name, _i):
         name = name.decode()
+        self.asked += name == "SIM_SPEEDUP"
         if name in self.settings:
             self._answer(Msg(kind="PARAM_VALUE", param_id=name, param_value=self.settings[name]))
         elif reply := self.no_such_param(name):
@@ -406,6 +414,44 @@ def test_real_only_after_it_says_the_parameter_does_not_exist(connect, monkeypat
     state, line = shown()
     assert state == "real" and line["passed"]
     assert _svc._simulated_reasons() == []
+
+
+def test_the_drones_own_board_is_real(connect, monkeypatch):
+    """The real one never answers the simulator question, only this one."""
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    aircraft = Aircraft(board=1149)
+    assert settle(connect(aircraft), "real") == "real"
+    state, line = shown()
+    assert state == "real" and line["passed"]
+    asked = aircraft.asked
+    time.sleep(0.15)
+    assert aircraft.asked == asked <= 2  # and it stops asking
+
+
+@pytest.mark.parametrize("board, component", [(0, 1), (1048, 1), (1149, 154)])
+def test_any_other_board_is_not_proof(connect, monkeypatch, board, component):
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    aircraft = Aircraft(board=board)
+    aircraft.board_component = component
+    connect(aircraft)
+    assert shown()[0] == "unknown"
+
+
+def test_a_simulator_that_claims_the_real_board_is_still_a_simulator(connect, monkeypatch):
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    worker = connect(Aircraft(board=1149, simulator=True))
+    assert settle(worker, "simulator") == "simulator"
+
+
+def test_it_gives_up_asking_until_preflight(connect, monkeypatch):
+    monkeypatch.setattr(_svc, "SIMULATOR", False)
+    aircraft = Aircraft()
+    worker = connect(aircraft)
+    time.sleep(0.4)
+    assert aircraft.asked == _svc.ASK_IF_SIMULATOR_TIMES
+    assert worker.aircraft == "unknown"  # silence is still not proof
+    aircraft.board = 1149
+    assert shown()[0] == "real"
 
 
 def test_a_silent_answer_is_unknown_and_warns(connect, monkeypatch):

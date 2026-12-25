@@ -40,6 +40,8 @@ class Flying(Aircraft):
 
     def command_long_send(self, _system, component, command, _confirm, flag, mode, *_):
         assert component == 1
+        if (command, flag) == (512, 148):
+            return  # asking which board it is changes nothing
         if command in OWN_COMMAND:
             mode = OWN_COMMAND[command]
         else:

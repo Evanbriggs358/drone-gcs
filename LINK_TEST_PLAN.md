@@ -70,8 +70,8 @@ none damaged or missing and 0 bytes sent.
 **Ask Evan before running it again.** The new code must be on the Pi first.
 
 The service runs with `DRONE_WATCH_ONLY=1`. Every message is checked just before it is written to the port.
-Only two kinds get through: "send me this reading this often" and "what is this setting?". Anything else is
-blocked and counted, and the page's buttons are refused.
+Only questions get through: "send me this reading this often", "what is this setting?" and "which board are
+you?". Anything else is blocked and counted, and the page's buttons are refused.
 
 **Can asking for data change saved rates?** Checked in the 4.7.3 source:
 

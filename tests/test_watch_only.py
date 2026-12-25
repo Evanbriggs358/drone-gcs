@@ -79,7 +79,8 @@ def watching(monkeypatch, tmp_path):
 def only_asks(msg) -> bool:
     return msg.get_type() == "PARAM_REQUEST_READ" or (
         msg.get_type() == "COMMAND_LONG"
-        and msg.command == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL)
+        and (msg.command == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
+             or (msg.command, msg.param1) == (mavlink.MAV_CMD_REQUEST_MESSAGE, 148)))
 
 
 def test_nothing_but_questions_reaches_the_flight_controller(watching):
@@ -100,7 +101,8 @@ def test_nothing_but_questions_reaches_the_flight_controller(watching):
     assert all(only_asks(msg) for msg in autopilot.heard)
     counts = worker.watch_only.as_dict()
     assert sum(counts["blocked"].values()) == 9
-    assert set(counts["sent"]) == {"read a setting", "ask for readings"}
+    assert set(counts["sent"]) == {
+        "read a setting", "ask for readings", "ask which board it is"}
 
 
 def test_every_button_is_refused(watching):
@@ -129,6 +131,9 @@ def test_messages_are_recognised_in_both_mavlink_versions(version):
 
     rate = out.command_long_encode(1, 1, mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0, 30, 1e5, 0, 0, 0, 0, 0)
     arm = out.command_long_encode(1, 1, mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 1, 0, 0, 0, 0, 0, 0)
+    for message, allowed in ((148, True), (242, False)):
+        once = out.command_long_encode(1, 1, 512, 0, message, 0, 0, 0, 0, 0, 0)
+        assert describe(pack(once))[1] is allowed
     assert describe(pack(rate)) == ("ask for readings", True)
     assert describe(pack(arm)) == ("command 400", False)
     assert describe(pack(out.param_request_read_encode(1, 1, b"X", -1))) == ("read a setting", True)

@@ -7,6 +7,7 @@ every part of the program, and pymavlink itself.
 from __future__ import annotations
 
 import logging
+import struct
 import threading
 from collections import Counter
 
@@ -18,6 +19,8 @@ log = logging.getLogger(__name__)
 SET_RATE = mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
 #: Asks for the value of one setting.
 READ_SETTING = mavlink.MAVLINK_MSG_ID_PARAM_REQUEST_READ
+#: Asks for one message, once. Only allowed for the board and firmware details.
+SEND_ONCE = mavlink.MAV_CMD_REQUEST_MESSAGE
 
 
 def describe(data: bytes) -> tuple[str, bool]:
@@ -38,6 +41,9 @@ def describe(data: bytes) -> tuple[str, bool]:
         command = int.from_bytes(body[28:30], "little")
         if command == SET_RATE:
             return "ask for readings", True
+        wanted = struct.unpack("<f", body[:4])[0]
+        if command == SEND_ONCE and wanted == mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION:
+            return "ask which board it is", True
         return f"command {command}", False
     message = mavlink.mavlink_map.get(kind)
     return message.msgname if message else f"message {kind}", False

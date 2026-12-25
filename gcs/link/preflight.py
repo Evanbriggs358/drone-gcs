@@ -158,8 +158,8 @@ def run_preflight(
 
 def _check_aircraft(aircraft: str) -> Check:
     if aircraft == "real":
-        return Check("Real or simulated", True, "Real: the flight controller says it is "
-                     "not a simulator")
+        return Check("Real or simulated", True, "Real: the flight controller has "
+                     "identified itself")
     if aircraft == "simulator":
         return Check("Real or simulated", False, "Simulated. These results describe a "
                      "simulation, not your drone", Severity.WARNING)
