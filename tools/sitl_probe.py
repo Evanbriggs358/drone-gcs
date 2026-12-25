@@ -13,11 +13,15 @@ another ground station.
 from __future__ import annotations
 
 import argparse
+import os
 import time
 
 import _path  # noqa: F401
 
 from pymavlink import mavutil
+
+# The simulator's battery is 12.6 V. Must be set before gcs is imported.
+os.environ.setdefault("DRONE_BATTERY_CELLS", "3")
 
 from gcs.link.preflight import run_preflight
 from gcs.link.state import VehicleState, apply_message

@@ -32,10 +32,10 @@ class FlightController:
     def __init__(self, store_speed_as=None):
         self.mav = self
         self.vehicle = SimpleNamespace(
-            cells=6, armed=False, last_heartbeat_s=time.monotonic())
+            armed=False, last_heartbeat_s=time.monotonic())
         self.store_speed_as = store_speed_as
         self.mission, self.count, self.inbox = {}, 0, []
-        self.written = 0
+        self.written, self.set_names = 0, []
         self.on_write = lambda count: None
         self.params = {"WP_SPD": 10.0, "WP_ACC": 2.5, "RTL_ALT_M": 15.0, "RTL_SPEED_MS": 0.0,
                        "FS_THR_ENABLE": 1, "FS_GCS_ENABLE": 0, "FS_EKF_ACTION": 1,
@@ -73,6 +73,7 @@ class FlightController:
     def param_set_send(self, _s, _c, name, value, _type):
         self._wrote()
         name = name.decode()
+        self.set_names.append(name)
         if name in self.params:  # names this firmware does not have get no answer
             self.params[name] = value
             self.inbox.append(Msg(kind="PARAM_VALUE", param_id=name, param_value=value))
@@ -122,6 +123,57 @@ def test_a_speed_stored_wrongly_fails_the_upload(upload):
     r = upload(FlightController(store_speed_as=10.0))
     assert r.status_code == 502
     assert "speed sent 6.50 m/s, stored 10.00 m/s" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("volts", [25.2, 22.8, 21.0, None], ids=str)
+def test_low_battery_limits_do_not_depend_on_how_full_it_is(upload, volts):
+    fc = FlightController()
+    fc.vehicle.battery_v = volts
+    assert upload(fc).status_code == 200
+    assert fc.params["BATT_LOW_VOLT"] == pytest.approx(21.6)
+    assert fc.params["BATT_CRT_VOLT"] == pytest.approx(21.0)
+    assert (fc.params["BATT_FS_LOW_ACT"], fc.params["BATT_FS_CRT_ACT"]) == (2, 1)
+
+
+@pytest.mark.parametrize("before, after", [
+    ((21.6, 21.0), (21.6, 21.0)),   # what the drone has now
+    ((22.2, 21.6), (22.2, 21.6)),   # both higher
+    ((22.2, 0.0), (22.2, 21.0)),    # each one is judged alone
+    ((21.5, 21.3), (21.6, 21.3)),
+    ((0.0, 0.0), (21.6, 21.0)),     # switched off
+], ids=str)
+def test_an_upload_never_lowers_a_battery_limit(upload, before, after):
+    fc = FlightController()
+    names = ("BATT_LOW_VOLT", "BATT_CRT_VOLT")
+    fc.params.update(zip(names, before))
+    unconfirmed = upload(fc).json()["failsafes"]["unconfirmed"]
+    assert [fc.params[n] for n in names] == pytest.approx(after)
+    assert not set(names) & set(unconfirmed)
+    # One that is already high enough is not written at all.
+    assert set(names) & set(fc.set_names) == {
+        n for n, old, new in zip(names, before, after) if old != new}
+
+
+def test_a_battery_limit_that_cannot_be_read_is_left_alone_and_reported(upload, monkeypatch):
+    fc = FlightController()
+    fc.params["BATT_LOW_VOLT"] = 22.2
+    read = _svc._get_param
+    monkeypatch.setattr(_svc, "_get_param", lambda link, name, *a, **k: (
+        None if name == "BATT_LOW_VOLT" else read(link, name, *a, **k)))
+    r = upload(fc)
+    assert fc.params["BATT_LOW_VOLT"] == 22.2 and "BATT_LOW_VOLT" not in fc.set_names
+    assert "BATT_LOW_VOLT" in r.json()["failsafes"]["unconfirmed"]
+
+
+@pytest.mark.parametrize("simulator, status", [(False, 409), (True, 200)])
+def test_a_simulator_battery_setting_is_refused_for_the_drone(
+        upload, monkeypatch, simulator, status):
+    monkeypatch.setattr(_svc, "BATTERY_CELLS", 3)
+    monkeypatch.setattr(_svc, "SIMULATOR", simulator)
+    fc = FlightController()
+    r = upload(fc)
+    assert r.status_code == status
+    assert simulator or ("3-cell" in r.json()["detail"] and fc.written == 0)
 
 
 def test_an_unconfirmed_default_speed_is_reported(upload):

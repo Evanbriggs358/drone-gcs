@@ -6,6 +6,10 @@ fails here instead of surviving until the first flight.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 from math import radians
 
 import pytest
@@ -128,10 +132,27 @@ class TestBattery:
         assert state.battery_current_a == pytest.approx(15.0)
         assert state.battery_remaining_pct == 85
 
-    def test_infers_6s_pack(self):
-        state = apply_message(VehicleState(), sys_status(voltage_mv=24_000))
-        assert state.cells == 6
-        assert state.battery_v_per_cell == pytest.approx(4.0)
+    @pytest.mark.parametrize("volts, per_cell", [
+        (25.2, 4.2),    # full
+        (22.8, 3.8),    # half empty
+        (21.0, 3.5),    # nearly empty. This used to be taken for a full 5-cell battery
+        (18.0, 3.0),    # flat
+        (0.0, 0.0),     # on USB only
+    ])
+    def test_the_battery_always_has_six_cells(self, volts, per_cell):
+        state = apply_message(VehicleState(), sys_status(voltage_mv=round(volts * 1000)))
+        assert state.battery_v_per_cell == pytest.approx(per_cell)
+
+    def test_an_unmeasured_voltage_is_none(self):
+        assert apply_message(VehicleState(), sys_status(voltage_mv=65535)).battery_v is None
+
+    @pytest.mark.parametrize("setting, works", [("3", True), ("0", False), ("six", False)])
+    def test_the_cell_setting_must_make_sense(self, setting, works):
+        result = subprocess.run(
+            [sys.executable, "-c", "from gcs.link.state import BATTERY_CELLS; print(BATTERY_CELLS)"],
+            env={**os.environ, "DRONE_BATTERY_CELLS": setting}, capture_output=True, text=True,
+        )
+        assert (result.stdout.strip() == setting) is works
 
     def test_unmeasured_current_is_none_not_negative(self):
         state = apply_message(VehicleState(), sys_status(current_ca=-1, remaining_pct=-1))

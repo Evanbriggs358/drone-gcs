@@ -322,6 +322,7 @@ was exercised against real ArduPilot, just running on a laptop.
 | `DRONE_FC_BAUD` | n/a | `921600` |
 | `DRONE_FAKE_CAMERA` | `1` | unset |
 | `DRONE_SIMULATOR` | `1` | unset |
+| `DRONE_BATTERY_CELLS` | `3` | unset, which means 6 |
 
 ### Untested — expect problems here first
 

@@ -187,6 +187,12 @@ output, the position of every thread and the process memory in `~/crash-logs`. T
 position of every thread to `~/crash-logs/companion.txt` if it crashes. It does not save its memory,
 because writing that to a slow card would delay the restart.
 
+## Battery size
+
+The battery is fixed at 6 cells (`DRONE_BATTERY_CELLS`). The simulator's battery is 12.6 V, so run the
+service with `DRONE_BATTERY_CELLS=3` for one with its usual settings. If that is left on for the real drone,
+pre-flight fails and uploads are refused.
+
 ## Flight controller parameters this software needs
 
 Set these in Mission Planner, with Evan's approval:

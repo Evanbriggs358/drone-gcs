@@ -10,9 +10,21 @@ messages, so the whole layer is verifiable without SITL or an aircraft.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from enum import IntEnum
+
+#: Cells in the drone's battery. Fixed, because voltage cannot tell a nearly empty 6-cell
+#: battery (21.0 V) from a full 5-cell one. A simulator's battery is 12.6 V, so for one
+#: with its usual settings start the service with DRONE_BATTERY_CELLS=3.
+REAL_BATTERY_CELLS = 6
+BATTERY_CELLS = int(os.environ.get("DRONE_BATTERY_CELLS", REAL_BATTERY_CELLS))
+if not 1 <= BATTERY_CELLS <= 14:
+    raise ValueError(f"DRONE_BATTERY_CELLS is {BATTERY_CELLS}, and it must be from 1 to 14")
+
+#: Volts per cell at which the drone comes home, and at which it lands where it is.
+LOW_CELL_V, CRITICAL_CELL_V = 3.6, 3.5
 
 #: MAV_MODE_FLAG_SAFETY_ARMED
 _ARMED_FLAG = 0b1000_0000
@@ -156,21 +168,8 @@ class VehicleState:
         return self.sensors_enabled & ~self.sensors_healthy
 
     @property
-    def cells(self) -> int | None:
-        """Best guess at LiPo cell count, for per-cell voltage display."""
-        if self.battery_v is None:
-            return None
-        # Resting cell voltage sits between 3.2 and 4.25 V; 6S is the design
-        # target but this keeps the display honest on a different pack.
-        for cells in range(1, 13):
-            if 3.2 <= self.battery_v / cells <= 4.25:
-                return cells
-        return None
-
-    @property
     def battery_v_per_cell(self) -> float | None:
-        cells = self.cells
-        return None if cells is None else self.battery_v / cells
+        return None if self.battery_v is None else self.battery_v / BATTERY_CELLS
 
     @property
     def wind_speed_ms(self) -> float | None:
@@ -290,8 +289,10 @@ def apply_message(state: VehicleState, msg) -> VehicleState:
         state.climb_rate_ms = msg.climb
 
     elif kind == "SYS_STATUS":
-        # voltage_battery is mV, current_battery is cA and -1 when unmeasured.
-        state.battery_v = msg.voltage_battery / 1000.0
+        # voltage_battery is mV and 65535 when unmeasured, current_battery is cA and -1.
+        state.battery_v = (
+            None if msg.voltage_battery == 65535 else msg.voltage_battery / 1000.0
+        )
         state.battery_current_a = (
             None if msg.current_battery == -1 else msg.current_battery / 100.0
         )

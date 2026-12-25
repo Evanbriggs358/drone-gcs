@@ -107,6 +107,21 @@ class TestBattery:
         assert not rep.ready_to_arm
         assert "V/cell" in find(rep, "Battery").detail
 
+    @pytest.mark.parametrize("volts, passed, blocks", [
+        (25.2, True, False),    # full
+        (22.8, True, False),    # half empty: 3.8 V per cell is the least allowed
+        (22.7, False, True),
+        (21.0, False, True),    # nearly empty. This used to pass, as a full 5-cell battery
+        (16.8, False, True),    # a full 4-cell battery fitted by mistake
+        (0.0, False, True),
+        (26.0, False, True),    # more than six cells can hold, so the reading is wrong
+    ])
+    def test_the_battery_is_judged_as_six_cells(self, volts, passed, blocks):
+        state = healthy_state()
+        state.battery_v, state.battery_remaining_pct = volts, None
+        check = find(run_preflight(state, mission_waypoint_count=1), "Battery")
+        assert (check.passed, check.blocks_launch) == (passed, blocks), check.detail
+
     def test_healthy_pack_reports_cell_count(self):
         assert "6S" in find(report(), "Battery").detail
 

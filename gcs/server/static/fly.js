@@ -692,7 +692,11 @@
         (confirmed("RTL_SPEED_MS") ? "" :
         `<p class="check warn"><b>Return speed not confirmed</b>
          <span>The aircraft may return home at survey speed, even on a low battery.
-         Check RTL_SPEED_MS before flying.</span></p>`);
+         Check RTL_SPEED_MS before flying.</span></p>`) +
+        (confirmed("BATT_LOW_VOLT") && confirmed("BATT_CRT_VOLT") ? "" :
+        `<p class="check warn"><b>Battery limits not confirmed</b>
+         <span>The aircraft may not come home in time on a low battery. Check BATT_LOW_VOLT
+         and BATT_CRT_VOLT before flying.</span></p>`);
 
       result.innerHTML = `<p class="check good"><b>Mission uploaded</b>
         <span>${data.items} items, verified by readback. At ${mission.altitude_m} m, camera

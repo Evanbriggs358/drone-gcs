@@ -14,12 +14,16 @@ manifest. Run tools/inspect_photos.py on the images afterwards to validate them.
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 
 import _path  # noqa: F401
 
 from pymavlink import mavutil
+
+# The simulator's battery is 12.6 V. Must be set before gcs is imported.
+os.environ.setdefault("DRONE_BATTERY_CELLS", "3")
 
 from gcs.companion.camera import FakeCamera
 from gcs.companion.capture import CameraFeedbackTrigger, CaptureService, CaptureSession

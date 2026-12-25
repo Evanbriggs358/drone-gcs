@@ -11,6 +11,7 @@ Environment:
     DRONE_PHOTO_ROOT    where flights are stored (default ~/flights)
     DRONE_FAKE_CAMERA   set to 1 to run without a real camera
     DRONE_WATCH_ONLY    set to 1 to ask for readings and refuse everything else
+    DRONE_BATTERY_CELLS cells in the battery (default 6)
     DRONE_CRASH_LOG     where a crash is written (default ~/crash-logs/companion.txt)
     DRONE_SIMULATOR     set to 1 when the flight controller is a simulator
 """

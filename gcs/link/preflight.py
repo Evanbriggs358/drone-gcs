@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
-from .state import VehicleState
+from .state import BATTERY_CELLS, VehicleState
 
 
 class Severity(str, Enum):
@@ -76,6 +76,8 @@ class PreflightLimits:
     max_hdop: float = 2.0
     #: A 6S pack at 3.8 V/cell is around 50% charge — too low to start a survey.
     min_cell_voltage: float = 3.8
+    #: A full cell is 4.2 V. More means another battery, or a wrong reading.
+    max_cell_voltage: float = 4.25
     #: Below this, a full-length mission will not finish.
     min_battery_pct: int = 60
 
@@ -204,12 +206,13 @@ def _check_battery(state: VehicleState, limits: PreflightLimits) -> Check:
         return Check("Battery", False, "No battery voltage reported")
 
     per_cell = state.battery_v_per_cell
-    if per_cell is None:
+    if per_cell > limits.max_cell_voltage:
         return Check(
             "Battery",
             False,
-            f"{state.battery_v:.1f} V — cell count not recognised, check the monitor calibration",
-            Severity.WARNING,
+            f"{state.battery_v:.1f} V is too high for a {BATTERY_CELLS}-cell battery. Either it is "
+            "a different battery, or the voltage reading is wrong, and then the low-battery "
+            "return would come too late",
         )
     if per_cell < limits.min_cell_voltage:
         return Check(
@@ -231,7 +234,7 @@ def _check_battery(state: VehicleState, limits: PreflightLimits) -> Check:
     return Check(
         "Battery",
         True,
-        f"{state.battery_v:.1f} V ({state.cells}S, {per_cell:.2f} V/cell)",
+        f"{state.battery_v:.1f} V ({BATTERY_CELLS}S, {per_cell:.2f} V/cell)",
     )
 
 

@@ -29,6 +29,12 @@ each flying day.
 - [ ] **Low battery only gives a warning now** (`BATT_FS_LOW_ACT` and `BATT_FS_CRT_ACT` are 0). A mission
       upload sets them to Return and Land. **A test flight before the first upload has no such protection**,
       so set them by hand first
+- [ ] **Calibrate the battery voltage against a multimeter.** Every battery limit here depends on that
+      reading being right. Props off, flight battery in: measure the battery with the multimeter, and
+      compare it with the voltage in Mission Planner. If they differ, use **Setup > Optional Hardware >
+      Battery Monitor**: type the multimeter's number into "Measured battery voltage". Then compare again
+- [ ] After the first upload, check that `BATT_LOW_VOLT` is still 21.6 and `BATT_CRT_VOLT` still 21.0. An
+      upload raises them to that if they are lower, and never lowers them
 - [ ] **Battery size:** `BATT_CAPACITY` is 3300 mAh, but the battery in `HARDWARE.md` is 5000. If you fly the
       5000, set it to match, or the percentage left will read too low
 - [ ] Radio loss is on (`FS_THR_ENABLE` = 1). Props off, turn the transmitter off, and check that Mission

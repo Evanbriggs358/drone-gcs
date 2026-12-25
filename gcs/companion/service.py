@@ -37,6 +37,10 @@ from pydantic import BaseModel, Field
 from ..link.counter import LinkCounter
 from ..link.param_error import DOES_NOT_EXIST, parse_param_error
 from ..link.state import (
+    BATTERY_CELLS,
+    CRITICAL_CELL_V,
+    LOW_CELL_V,
+    REAL_BATTERY_CELLS,
     FRESH_S,
     THROTTLE_SETTINGS,
     VehicleState,
@@ -1441,6 +1445,13 @@ def upload_mission_endpoint(request: MissionRequest) -> dict:
     than reporting a success the aircraft would not honour. Refused while armed.
     """
     items = _build_items(request)
+    if BATTERY_CELLS != REAL_BATTERY_CELLS and worker.aircraft != "simulator":
+        # A setting left over from the simulator would switch the low-battery return off.
+        raise HTTPException(
+            409,
+            f"Nothing was uploaded: the Pi is set for a {BATTERY_CELLS}-cell battery, and the drone "
+            f"has {REAL_BATTERY_CELLS}. Remove DRONE_BATTERY_CELLS from its settings and restart it",
+        )
     try:
         worker.require_disarmed()
     except UploadRefused as reason:
@@ -1640,6 +1651,19 @@ def _set_param(link, name: str, value: float, timeout: float = 4.0) -> bool:
     return False
 
 
+def _raise_param(link, name: str, least: float) -> bool:
+    """Make a setting at least this much. Never lowers it.
+
+    If the drone does not say what it has now, nothing is written, because that could
+    lower it. The upload then reports the setting as unconfirmed.
+    """
+    for _ in range(3):
+        now = _get_param(link, name)
+        if now is not None:
+            return now >= least - 0.001 or _set_param(link, name, least)
+    return False
+
+
 def _set_failsafes(ground_speed_ms: float) -> dict:
     """Configure ArduPilot failsafe parameters for a mapping mission.
 
@@ -1653,10 +1677,10 @@ def _set_failsafes(ground_speed_ms: float) -> dict:
                 "FS_EKF_ACTION": _set_param(link, "FS_EKF_ACTION", 1),
                 "BATT_FS_LOW_ACT": _set_param(link, "BATT_FS_LOW_ACT", 2),
                 "BATT_FS_CRT_ACT": _set_param(link, "BATT_FS_CRT_ACT", 1),
-                "BATT_LOW_VOLT": _set_param(link, "BATT_LOW_VOLT",
-                    3.5 * (worker.vehicle.cells or 4)),
-                "BATT_CRT_VOLT": _set_param(link, "BATT_CRT_VOLT",
-                    3.3 * (worker.vehicle.cells or 4)),
+                "BATT_LOW_VOLT": _raise_param(
+                    link, "BATT_LOW_VOLT", LOW_CELL_V * BATTERY_CELLS),
+                "BATT_CRT_VOLT": _raise_param(
+                    link, "BATT_CRT_VOLT", CRITICAL_CELL_V * BATTERY_CELLS),
                 # The mission sets the speed too, but the autopilot forgets that
                 # when AUTO is left and re-entered, and falls back to this.
                 "WP_SPD": _set_param(link, "WP_SPD", ground_speed_ms),
